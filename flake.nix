@@ -157,6 +157,19 @@
             fi
             exec "${self.packages.${pkgs.system}.default}/bin/${name}" "$@"
           '';
+          # The SvelteKit dashboard ships from the separate amc-dashboard
+          # repo's release pipeline, not from this flake. The unit executes
+          # this stable symlink and fails loudly (vhost stays 502) until a
+          # release has actually been published — no fake fallback build.
+          dashboardRelease = "/var/lib/amc-dashboard-releases/current";
+          dashboardNode = pkgs.writeShellScript "amc-dashboard-release" ''
+            release="${dashboardRelease}/build/index.js"
+            if [ -f "$release" ]; then
+              exec "${pkgs.nodejs_22}/bin/node" "$release"
+            fi
+            echo "amc-dashboard-web: no release at $release" >&2
+            exit 1
+          '';
         in {
           imports = [
             ./radio/liquidsoap.nix
@@ -414,6 +427,30 @@
                 description = "Port Sharry binds to locally.";
               };
             };
+
+            # Player dashboard (SvelteKit adapter-node, behind nginx)
+            dashboard = {
+              enable = lib.mkEnableOption "AMC player dashboard web app";
+              environmentFile = lib.mkOption {
+                type = lib.types.nullOr lib.types.path;
+                default = null;
+                description = ''
+                  Optional environment file holding SESSION_SECRET (plus the
+                  app's non-public configuration). Null keeps the unit
+                  evaluable before the owner has created the agenix secret.
+                '';
+              };
+              port = lib.mkOption {
+                type = lib.types.port;
+                default = 7010;
+                description = "Loopback port for the dashboard web process.";
+              };
+              publicUrl = lib.mkOption {
+                type = lib.types.str;
+                default = "https://dashboard.aseanmotorclub.com";
+                description = "Public HTTPS origin the app is served at.";
+              };
+            };
           };
 
           config = lib.mkIf cfg.enable {
@@ -441,6 +478,9 @@
               ]
               ++ lib.optionals cfg.workshop.enable [
                 "d /var/lib/amc-workshop-releases 0755 root root -"
+              ]
+              ++ lib.optionals cfg.dashboard.enable [
+                "d /var/lib/amc-dashboard-releases 0755 root root -"
               ]
               ++ lib.optionals cfg.sharry.enable [
                 "d /var/lib/sharry 0750 sharry sharry -"
@@ -1080,6 +1120,40 @@
                 locations."/".return =
                   "301 https://${cfg.workshop.publicHost}/workshop/";
               };
+
+            # Player dashboard. Owns its loopback port (no socket activation):
+            # HOST is the binding, so a misconfiguration cannot expose the
+            # session-bearing app on 0.0.0.0 and bypass nginx.
+            systemd.services.amc-dashboard-web = lib.mkIf cfg.dashboard.enable {
+              description = "AMC player dashboard (SvelteKit adapter-node)";
+              wantedBy = ["multi-user.target"];
+              after = ["network.target"];
+              serviceConfig = {
+                Type = "simple";
+                DynamicUser = true;
+                StateDirectory = "amc-dashboard";
+                StateDirectoryMode = "0700";
+                UMask = "0077";
+                Restart = "always";
+                RestartSec = "5";
+                ProtectSystem = "strict";
+                ProtectHome = true;
+                PrivateTmp = true;
+                NoNewPrivileges = true;
+                Environment = [
+                  "HOST=127.0.0.1"
+                  "PORT=${toString cfg.dashboard.port}"
+                  "ORIGIN=${cfg.dashboard.publicUrl}"
+                  "NODE_ENV=production"
+                ];
+                EnvironmentFile = lib.optional (
+                  cfg.dashboard.environmentFile != null
+                ) cfg.dashboard.environmentFile;
+              };
+              script = ''
+                exec ${dashboardNode}
+              '';
+            };
 
             systemd.services.amc-radio = {
               wantedBy = ["multi-user.target"];
