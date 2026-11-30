@@ -48,6 +48,10 @@ DEFAULT_AI_MODEL = os.environ.get("DEFAULT_AI_MODEL", "qwen/qwen3.7-flash")
 TRANSLATION_AI_MODEL = os.environ.get("TRANSLATION_AI_MODEL", "google/gemma-4-31b-it")
 LOCAL_TIMEZONE = os.environ.get("LOCAL_TIMEZONE", "Asia/Bangkok")
 
+# YouTube critical-analysis grounding (OpenRouter `web` plugin)
+YOUTUBE_ANALYSIS_WEB_SEARCH = os.environ.get("YOUTUBE_ANALYSIS_WEB_SEARCH", "1") != "0"
+YOUTUBE_ANALYSIS_WEB_RESULTS = int(os.environ.get("YOUTUBE_ANALYSIS_WEB_RESULTS", "5"))
+
 # Bot Agentic Loop Configuration
 BOT_MAX_ITERATIONS = int(os.environ.get("BOT_MAX_ITERATIONS", "8"))
 BOT_TOOL_STATUS_DELAY_SECONDS = float(os.environ.get("BOT_TOOL_STATUS_DELAY_SECONDS", "5.0"))

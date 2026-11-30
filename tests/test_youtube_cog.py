@@ -9,6 +9,8 @@ from amc_peripheral.bot.youtube_cog import (
     _split_message,
     _score_bar,
     _format_analysis_header,
+    _format_sources,
+    extract_citations,
 )
 from amc_peripheral.bot.youtube_transcript import TranscriptResult, TranscriptSegment
 from amc_peripheral.bot.ai_models import ContentTriageResult
@@ -297,3 +299,135 @@ class TestYouTubeCog:
 
         result = await cog._critical_analysis("Test", "transcript", triage)
         assert result == "Critical analysis here."
+
+    @pytest.mark.asyncio
+    async def test_critical_analysis_requests_web_search(self, cog):
+        """Analysis call must ask OpenRouter's web plugin for grounding."""
+        triage = ContentTriageResult(
+            controversialness=8,
+            confidence=9,
+            info_quality=2,
+            needs_analysis=True,
+            topics=["claim A"],
+        )
+
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        mock_response.choices[0].message.content = "Analysis."
+
+        create = AsyncMock(return_value=mock_response)
+        cog.openai_client.chat.completions.create = create
+
+        with (
+            patch("amc_peripheral.bot.youtube_cog.YOUTUBE_ANALYSIS_WEB_SEARCH", True),
+            patch("amc_peripheral.bot.youtube_cog.YOUTUBE_ANALYSIS_WEB_RESULTS", 4),
+        ):
+            await cog._critical_analysis("Test", "transcript", triage)
+
+        kwargs = create.call_args.kwargs
+        assert kwargs["extra_body"]["plugins"] == [{"id": "web", "max_results": 4}]
+
+    @pytest.mark.asyncio
+    async def test_critical_analysis_skips_web_search_when_disabled(self, cog):
+        """Grounding off must not add the plugins payload."""
+        triage = ContentTriageResult(
+            controversialness=8,
+            confidence=9,
+            info_quality=2,
+            needs_analysis=True,
+            topics=[],
+        )
+
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        mock_response.choices[0].message.content = "Analysis."
+
+        create = AsyncMock(return_value=mock_response)
+        cog.openai_client.chat.completions.create = create
+
+        with patch("amc_peripheral.bot.youtube_cog.YOUTUBE_ANALYSIS_WEB_SEARCH", False):
+            result = await cog._critical_analysis("Test", "transcript", triage)
+
+        assert "extra_body" not in create.call_args.kwargs
+        assert result == "Analysis."
+
+    @pytest.mark.asyncio
+    async def test_critical_analysis_appends_citations(self, cog):
+        """Citations from the web plugin must be rendered as a Sources list."""
+        triage = ContentTriageResult(
+            controversialness=9,
+            confidence=9,
+            info_quality=1,
+            needs_analysis=True,
+            topics=["claim A"],
+        )
+
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        message = mock_response.choices[0].message
+        message.content = "The claim is false."
+        message.annotations = [
+            {
+                "type": "url_citation",
+                "url_citation": {
+                    "url": "https://example.com/fact",
+                    "title": "Example Fact Check",
+                },
+            }
+        ]
+
+        cog.openai_client.chat.completions.create = AsyncMock(return_value=mock_response)
+
+        with patch("amc_peripheral.bot.youtube_cog.YOUTUBE_ANALYSIS_WEB_SEARCH", True):
+            result = await cog._critical_analysis("Test", "transcript", triage)
+
+        assert "The claim is false." in result
+        assert "Sources Consulted" in result
+        assert "https://example.com/fact" in result
+
+
+class TestExtractCitations:
+    """Tests for parsing OpenRouter web-plugin annotations."""
+
+    def test_extracts_and_dedupes(self):
+        message = MagicMock()
+        message.annotations = [
+            {
+                "type": "url_citation",
+                "url_citation": {"url": "https://a.example/x", "title": "A"},
+            },
+            {
+                "type": "url_citation",
+                "url_citation": {"url": "https://a.example/x", "title": "A dup"},
+            },
+            {
+                "type": "url_citation",
+                "url_citation": {"url": "https://b.example/y", "title": "B"},
+            },
+        ]
+        citations = extract_citations(message)
+        assert [c["url"] for c in citations] == [
+            "https://a.example/x",
+            "https://b.example/y",
+        ]
+        assert citations[0]["title"] == "A"
+
+    def test_ignores_other_annotation_types(self):
+        message = MagicMock()
+        message.annotations = [{"type": "file_path", "file_path": {"file_id": "x"}}]
+        assert extract_citations(message) == []
+
+    def test_no_annotations(self):
+        message = MagicMock()
+        message.annotations = None
+        assert extract_citations(message) == []
+
+    def test_falls_back_to_url_as_title(self):
+        message = MagicMock()
+        message.annotations = [
+            {"type": "url_citation", "url_citation": {"url": "https://c.example/z"}}
+        ]
+        assert extract_citations(message)[0]["title"] == "https://c.example/z"
+
+    def test_format_sources_empty(self):
+        assert _format_sources([]) == ""
