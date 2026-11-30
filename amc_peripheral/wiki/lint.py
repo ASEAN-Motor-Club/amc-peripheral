@@ -1,7 +1,6 @@
 """Lint orchestrator: scan wiki for issues and propose/auto-apply fixes."""
 
 import logging
-from typing import Optional
 
 from amc_peripheral.wiki.storage import WikiStorage
 from amc_peripheral.wiki.retrieval import WikiRetrieval

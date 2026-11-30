@@ -56,7 +56,7 @@ def test_ingest_conversation_with_facts(wiki_ingest):
             "summary": "Popular with player 123",
         }
     ]
-    affected = wiki_ingest.ingest_conversation(
+    wiki_ingest.ingest_conversation(
         player_id="123",
         player_name="TestPlayer",
         messages=messages,
