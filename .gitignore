@@ -68,8 +68,9 @@ target/
 # Jupyter Notebook
 .ipynb_checkpoints
 
-# pyenv
-.python-version
+# pyenv / uv — .python-version is committed on purpose: it pins CI and local
+# `uv run` to the interpreter the Nix package ships (3.12), so PyO3-backed
+# sdists never try to build against a newer CPython.
 
 # celery beat schedule file
 celerybeat-schedule
