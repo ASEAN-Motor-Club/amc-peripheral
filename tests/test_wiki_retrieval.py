@@ -4,7 +4,6 @@ import os
 import tempfile
 import pytest
 
-from amc_peripheral.wiki.storage import WikiStorage
 from amc_peripheral.wiki.retrieval import WikiRetrieval
 
 

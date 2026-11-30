@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .community import SCHEMA as COMMUNITY_SCHEMA
+from .text import clean_text as _clean_text
+from .text import slugify
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS workshop_collection (
@@ -43,9 +45,6 @@ CREATE TABLE IF NOT EXISTS workshop_collection_item (
 CREATE INDEX IF NOT EXISTS ix_collection_item_order
     ON workshop_collection_item(collection_id, position);
 """
-
-from .text import clean_text as _clean_text
-from .text import slugify
 
 MAX_COLLECTIONS = 50
 MAX_ITEMS = 100

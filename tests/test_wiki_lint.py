@@ -34,12 +34,12 @@ def test_lint_finds_orphans(wiki_lint):
 
 def test_lint_finds_missing_links(wiki_lint):
     """Test that lint finds pages mentioning each other without links."""
-    p1 = wiki_lint.storage.create_page(
+    wiki_lint.storage.create_page(
         title="player:Alice",
         category="player",
         content="Alice often races against Bob.",
     )
-    p2 = wiki_lint.storage.create_page(
+    wiki_lint.storage.create_page(
         title="player:Bob",
         category="player",
         content="Bob is a fast driver.",

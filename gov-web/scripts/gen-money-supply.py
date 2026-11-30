@@ -309,8 +309,10 @@ def main():
     xs = range(len(months_ext))
     fm = data['monthly']['interest_paid']
     fm.insert(0, 0.0)  # anchor month has no flow data
-    wt = data['monthly']['wealth_tax']; wt.insert(0, 0.0)
-    di = data['monthly']['delivery_income']; di.insert(0, 0.0)
+    wt = data['monthly']['wealth_tax']
+    wt.insert(0, 0.0)
+    di = data['monthly']['delivery_income']
+    di.insert(0, 0.0)
     ax.bar([i - w for i in xs], [f / M for f in fm],
            width=w, color="#d4351c", alpha=0.8, label="Interest minted")
     ax.bar(list(xs), [f / M for f in wt],
@@ -386,7 +388,6 @@ def main():
     colors = {"current": "#1d70b8", "zero": "#00703c", "legacy": "#d4351c"}
     labels = {"current": f"Current rate ({rate*100:.1f}%/day)",
               "zero": "Zero interest", "legacy": "Legacy rate (2.2%/day)"}
-    fwd_m = [months[-1]] + [f"M+{i}" for i in range(1, 13)]
     for label, s in scenarios.items():
         a1.plot(range(len(s["deposits"])), [bn(d) for d in s["deposits"]],
                 color=colors[label], lw=2, label=labels[label])

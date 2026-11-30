@@ -1,7 +1,6 @@
 """Wiki index generation and caching."""
 
 import logging
-from typing import Optional
 
 from amc_peripheral.wiki.storage import WikiStorage
 
@@ -86,10 +85,10 @@ class WikiIndex:
             outbound = self.storage.get_links_from(page_id)
             inbound = self.storage.get_links_to(page_id)
             if outbound:
-                links = ", ".join(l["to_title"] for l in outbound)
+                links = ", ".join(link["to_title"] for link in outbound)
                 lines.append(f"Links to: {links}")
             if inbound:
-                links = ", ".join(l["from_title"] for l in inbound)
+                links = ", ".join(link["from_title"] for link in inbound)
                 lines.append(f"Linked from: {links}")
 
         return "\n".join(lines)

@@ -2031,7 +2031,7 @@ async def test_remove_playlist_songs_renumbers(cog):
     """Multi-remove deletes the rows and compacts positions to 1..N."""
     playlist_id = cog.db.create_playlist(discord_id="user1", name="multi rm")
     a = cog.db.add_song_to_playlist(playlist_id, "Song A", "Song A")
-    b = cog.db.add_song_to_playlist(playlist_id, "Song B", "Song B")
+    cog.db.add_song_to_playlist(playlist_id, "Song B", "Song B")
     c = cog.db.add_song_to_playlist(playlist_id, "Song C", "Song C")
 
     removed = cog.db.remove_playlist_songs(playlist_id, [a, c])
@@ -2102,9 +2102,9 @@ async def test_playlist_edit_view_empty_playlist(cog):
     assert selects == []
     buttons = [c for c in view.children if isinstance(c, discord.ui.Button)]
     labels = [b.label for b in buttons]
-    assert any("Remove selected" in l for l in labels)
-    assert any("Rename" in l for l in labels)
-    assert any("Clear" in l for l in labels)
+    assert any("Remove selected" in label for label in labels)
+    assert any("Rename" in label for label in labels)
+    assert any("Clear" in label for label in labels)
 
 
 @pytest.mark.asyncio
