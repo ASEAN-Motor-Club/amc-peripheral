@@ -275,15 +275,12 @@ def _recv_exact(sock: SocketLike, n: int) -> bytes:
     return b"".join(chunks)
 
 
-def recv_frame(sock: SocketLike, max_bytes: int = MAX_FRAME_BYTES) -> dict[str, Any]:
-    """Read one framed JSON object, rejecting oversized or malformed payloads."""
-    header = _recv_exact(sock, 4)
-    (length,) = struct.unpack("!I", header)
-    if length > max_bytes:
-        raise FrameTooLarge(f"frame is {length} bytes; limit is {max_bytes}")
-    if length == 0:
+def decode_frame_body(body: bytes, max_bytes: int = MAX_FRAME_BYTES) -> dict[str, Any]:
+    """Decode a length-stripped frame body into a JSON object."""
+    if len(body) > max_bytes:
+        raise FrameTooLarge(f"frame is {len(body)} bytes; limit is {max_bytes}")
+    if not body:
         raise ProtocolError("empty frame")
-    body = _recv_exact(sock, length)
     try:
         payload = json.loads(body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -291,3 +288,12 @@ def recv_frame(sock: SocketLike, max_bytes: int = MAX_FRAME_BYTES) -> dict[str, 
     if not isinstance(payload, dict):
         raise ProtocolError("frame payload must be a JSON object")
     return payload
+
+
+def recv_frame(sock: SocketLike, max_bytes: int = MAX_FRAME_BYTES) -> dict[str, Any]:
+    """Read one framed JSON object, rejecting oversized or malformed payloads."""
+    header = _recv_exact(sock, 4)
+    (length,) = struct.unpack("!I", header)
+    if length > max_bytes:
+        raise FrameTooLarge(f"frame is {length} bytes; limit is {max_bytes}")
+    return decode_frame_body(_recv_exact(sock, length), max_bytes)
