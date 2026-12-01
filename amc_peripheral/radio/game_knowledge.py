@@ -242,6 +242,60 @@ def _build_tools(game_knowledge_guide: str) -> list[dict]:
                 },
             },
         },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_road_distance",
+                "description": (
+                    "Driving distance between two Motor Town places along the "
+                    "game's road network. Use it for any 'how far is X from Y' or "
+                    "trip-length question instead of guessing from map "
+                    "coordinates: Jeju's roads run 1.5x-3x the straight line. "
+                    "Returns road km, straight-line km and the detour factor."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "origin": {
+                            "type": "string",
+                            "description": "Starting place name (e.g. 'Copper Mine #1', 'Jeju')",
+                        },
+                        "destination": {
+                            "type": "string",
+                            "description": "Destination place name (e.g. 'Steel Mill Steel Coil')",
+                        },
+                    },
+                    "required": ["origin", "destination"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "plan_route",
+                "description": (
+                    "Best visiting ORDER for several Motor Town places (traveling "
+                    "salesman on the game's road graph), with total driving "
+                    "distance. Use it for 'plan a run/supply loop for these towns' "
+                    "instead of choosing an order yourself. Exact up to 11 stops."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "stops": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Place names to visit, first = start (e.g. ['Jeju','Aewol','Hallim','Ara'])",
+                        },
+                        "loop": {
+                            "type": "boolean",
+                            "description": "True for a round trip back to the first stop",
+                        },
+                    },
+                    "required": ["stops"],
+                },
+            },
+        },
     ]
     return tools
 
@@ -521,6 +575,39 @@ async def _execute_tool(
                             formatted += f"- **{cmd_name}**: {description}\n"
                     formatted += "\n"
                 return formatted
+
+        elif name == "get_road_distance":
+            from amc_peripheral.bot import road_distance
+
+            origin = (args.get("origin") or "").strip()
+            destination = (args.get("destination") or "").strip()
+            if not origin or not destination:
+                return "Error: both 'origin' and 'destination' are required."
+            try:
+                result = await asyncio.to_thread(
+                    road_distance.distance, origin, destination
+                )
+            except road_distance.UnknownPlace as exc:
+                hint = ", ".join(exc.suggestions) or "try a different word"
+                return f"Unknown place '{exc.spec}'. Closest place names: {hint}."
+            return road_distance.format_result(result)
+
+        elif name == "plan_route":
+            from amc_peripheral.bot import road_distance
+
+            stops = [s for s in (args.get("stops") or []) if s and str(s).strip()]
+            if len(stops) < 2:
+                return "Error: 'stops' needs at least two place names."
+            try:
+                result = await asyncio.to_thread(
+                    road_distance.plan, stops, bool(args.get("loop"))
+                )
+            except road_distance.UnknownPlace as exc:
+                hint = ", ".join(exc.suggestions) or "try a different word"
+                return f"Unknown place '{exc.spec}'. Closest place names: {hint}."
+            except ValueError as exc:
+                return f"Error: {exc}"
+            return road_distance.format_plan(result)
 
         return f"Unknown tool: {name}"
 

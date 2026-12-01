@@ -34,6 +34,7 @@ from amc_peripheral.utils.game_utils import announce_in_game
 from amc_peripheral.bot import wiki_kb
 from amc_peripheral.bot import backend_db
 from amc_peripheral.bot import motorpedia
+from amc_peripheral.bot import road_distance
 from amc_peripheral.memory.storage import MemoryStorage
 from amc_peripheral.memory.player_index import PlayerIndex
 from amc_peripheral.wiki.memory import MemoryStore
@@ -474,7 +475,9 @@ class KnowledgeCog(commands.Cog):
                                    "player <name or id> (who a player is, their aliases & nicknames), "
                                    "history <term> [player] (search the raw chat message log, NOT memory), "
                                    "motorpedia <topic> (in-game help/encyclopedia article, e.g. 'town policy' or 'fuel management'), "
-                                   "location <place> (map/delivery-point name → its 3D coordinates; answers 'where is X', e.g. 'location Oji Drilling'), "
+                                   "location <place> (map/delivery-point name → its 3D coordinates; answers 'where is X', e.g. 'location Oji Drilling'), " \
+                                   "distance <A> to <B> (driving distance along the game's roads between two places, e.g. 'distance Copper Mine #1 to Steel Mill Steel Coil' — use this for any 'how far is X from Y' or trip-length question instead of guessing; roads run 1.5-3x the straight line), " \
+                                   "plan <A>, <B>, <C> [, ...] [loop] (best visiting ORDER for several stops — traveling salesman on the road graph — use it for 'plan a run/supply loop', e.g. 'plan Jeju, Aewol, Hallim, Ara'; add 'loop' for a round trip), " \
                                    "song (currently playing). "
                                    "Example: 'vehicle Tronko' returns specs.",
                     "parameters": {
@@ -1264,6 +1267,42 @@ class KnowledgeCog(commands.Cog):
                 indent=2,
             )
 
+        elif verb == "plan":
+            stops, want_loop = road_distance.parse_plan_query(args)
+            if len(stops) < 2:
+                return (
+                    "Error: plan needs at least two stops. Usage: "
+                    "plan Jeju, Aewol, Hallim, Ara [loop]"
+                )
+            try:
+                result = await asyncio.to_thread(road_distance.plan, stops, want_loop)
+            except road_distance.UnknownPlace as exc:
+                hint = ", ".join(exc.suggestions) or "try a shorter or different word"
+                return f"Unknown place '{exc.spec}'. Closest place names: {hint}."
+            except ValueError as exc:
+                return f"Error: {exc}"
+            return road_distance.format_plan(result)
+
+        elif verb == "distance":
+            route = road_distance.parse_route_query(args)
+            if not route:
+                return (
+                    "Error: distance needs two places. Usage: distance <from> to <to> "
+                    "(e.g. 'distance Copper Mine #1 to Steel Mill Steel Coil'). "
+                    "Coordinates work as x,y. Reported distance is along the game's roads."
+                )
+            try:
+                result = await asyncio.to_thread(road_distance.distance, *route)
+            except road_distance.UnknownPlace as exc:
+                hint = ", ".join(exc.suggestions) or "try a shorter or different word"
+                return (
+                    f"Unknown place '{exc.spec}' in '{args}'. Closest place names: {hint}."
+                )
+            except Exception as e:  # noqa: BLE001 - tool must never raise into the loop
+                log.warning(f"distance tool failed: {e}")
+                return f"Error: could not compute that route: {e}"
+            return road_distance.format_result(result)
+
         elif verb == "history":
             if not args:
                 return "Error: Search term required. Usage: history <term> [player name]"
@@ -1293,7 +1332,8 @@ class KnowledgeCog(commands.Cog):
             return (
                 f"Error: Unknown command '{verb}'. "
                 f"Available: vehicle, cargo, part, deliverypoint, cargospace, cargotype, "
-                f"compare, subsidies, commands, song, server, motorpedia, player, history, location, search"
+                f"compare, subsidies, commands, song, server, motorpedia, player, history, "
+                f"location, distance, plan, search"
             )
 
     async def _execute_wiki(self, arguments: dict, player_id: Optional[str] = None) -> str:

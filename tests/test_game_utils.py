@@ -5,7 +5,12 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 
 from amc_peripheral import settings
-from amc_peripheral.utils.game_utils import announce_in_game, game_api_request
+from amc_peripheral.utils.game_utils import (
+    CHAT_SEGMENT_CHARS,
+    MAX_CHAT_SEGMENTS,
+    announce_in_game,
+    game_api_request,
+)
 
 
 class _FakeResp:
@@ -66,9 +71,10 @@ async def test_announce_plain_text_untouched():
 
 @pytest.mark.asyncio
 async def test_announce_none_message_no_crash():
+    """An empty/None message is a no-op, not an empty chat post."""
     session = FakeSession()
     await announce_in_game(session, None)
-    assert _posted_message(session.urls[0]) == ""
+    assert session.urls == []
 
 
 @pytest.mark.asyncio
@@ -82,12 +88,43 @@ async def test_announce_preserves_type_and_color_params():
 
 @pytest.mark.asyncio
 async def test_announce_does_not_truncate_long_message():
-    """Replies go out in full — no 140-char game-chat brevity cap (2026-09-13)."""
+    """Replies go out in full — wrapped across chat lines, never cut (2026-09-13)."""
     long = "Hey Moo! Couldn't dig up the exact command in my notes, sorry. " * 5
     assert len(long) > 140
     session = FakeSession()
     await announce_in_game(session, long)
-    assert _posted_message(session.urls[0]) == long
+    posted = " ".join(_posted_message(u) for u in session.urls)
+    assert posted == long.strip()
+    assert all(len(_posted_message(u)) <= CHAT_SEGMENT_CHARS for u in session.urls)
+
+
+@pytest.mark.asyncio
+async def test_announce_splits_multiline_answer_into_chat_lines():
+    """A numbered answer must not arrive as its first line only.
+
+    Motor Town's chat window shows just the first line of a multi-line message,
+    so a list sent as one string reads to the player as "she never answered".
+    """
+    answer = "Just the order, freeman:\n1. Jeju (start)\n2. Seongsan\n3. Ara"
+    session = FakeSession()
+    await announce_in_game(session, answer)
+    posted = [_posted_message(u) for u in session.urls]
+    assert posted == [
+        "Just the order, freeman:",
+        "1. Jeju (start)",
+        "2. Seongsan",
+        "3. Ara",
+    ]
+    assert all("\n" not in p for p in posted)
+
+
+@pytest.mark.asyncio
+async def test_announce_caps_chat_flood():
+    """More than MAX_CHAT_SEGMENTS lines are capped, with no silent cut mid-line."""
+    session = FakeSession()
+    await announce_in_game(session, "\n".join(f"line {i}" for i in range(25)))
+    assert len(session.urls) == MAX_CHAT_SEGMENTS
+    assert _posted_message(session.urls[-1]) == f"line {MAX_CHAT_SEGMENTS - 1}"
 
 
 @pytest.mark.asyncio
