@@ -16,6 +16,14 @@ def run(tmp_path, code: str, language: str = "python", **kwargs):
     return G.execute_request(req, tmp_path)
 
 
+def test_vm_memory_exceeds_guest_address_space_limit() -> None:
+    """Otherwise the guest OOM killer fires first and RLIMIT_AS means nothing."""
+    from amc_peripheral.sandbox import vm as V
+
+    cfg = V.SandboxConfig(kernel_image="/k", rootfs_image="/r")
+    assert cfg.mem_size_mib * 1024 * 1024 > G.RLIMIT_AS_BYTES
+
+
 class TestListener:
     def test_prefers_vsock_and_never_touches_inet(self, monkeypatch) -> None:
         """A CONFIG_INET=n guest kernel must never see an AF_INET socket."""

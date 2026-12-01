@@ -91,7 +91,9 @@ class SandboxConfig:
     firecracker_bin: str = "firecracker"
     runtime_dir: Path = Path("/run/annie-sandbox")
     vcpu_count: int = 1
-    mem_size_mib: int = 256
+    # Must exceed the guest's RLIMIT_AS (768 MiB) or the limit is decorative:
+    # the guest OOM killer would fire first and numpy/matplotlib could not load.
+    mem_size_mib: int = 1024
     boot_timeout_s: float = 5.0
     max_concurrent: int = 2
     warm_pool_size: int = 1

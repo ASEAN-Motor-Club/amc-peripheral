@@ -89,7 +89,10 @@ in {
 
     memoryMax = lib.mkOption {
       type = lib.types.str;
-      default = "1536M";
+      # (warmPoolSize + maxConcurrent) VMs at 1024 MiB each, plus ~250 MiB for
+      # the Python daemon. Keep this in step with those options or the kernel
+      # OOM killer takes the daemon down with a running VM.
+      default = "3328M";
       description = "systemd MemoryMax for the whole sandbox service.";
     };
 
@@ -107,6 +110,11 @@ in {
         message = "services.annie-sandbox.bindHost must be a specific address (Tailscale), not 0.0.0.0.";
       }
     ];
+
+    # The kvm group is not guaranteed to exist on a host that never enabled
+    # libvirtd, and systemd fails the unit outright if SupplementaryGroups names
+    # a missing group.
+    users.groups.kvm = lib.mkDefault {};
 
     users.groups.annie-sandbox = {};
     users.users.annie-sandbox = {
@@ -136,7 +144,7 @@ in {
 
         # Hard caps: the sandbox must never be able to starve the game server.
         MemoryMax = cfg.memoryMax;
-        MemoryHigh = "1024M";
+        MemoryHigh = "2816M";
         CPUQuota = cfg.cpuQuota;
         Nice = 15;
         IOSchedulingClass = "idle";
