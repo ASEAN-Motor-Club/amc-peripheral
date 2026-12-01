@@ -39,15 +39,22 @@ class DistanceCog(commands.Cog):
         origin="Starting place, or coordinates as x,y",
         destination="Destination place, or coordinates as x,y",
     )
-    @app_commands.autocomplete(origin=_name_autocomplete, destination=_name_autocomplete)
+    @app_commands.autocomplete(
+        origin=_name_autocomplete, destination=_name_autocomplete
+    )
     async def distance(
         self, interaction: discord.Interaction, origin: str, destination: str
     ):
         await interaction.response.defer(thinking=True)
         try:
-            result = await asyncio.to_thread(road_distance.distance, origin, destination)
+            result = await asyncio.to_thread(
+                road_distance.distance, origin, destination
+            )
         except road_distance.UnknownPlace as exc:
-            hint = ", ".join(exc.suggestions) or "try a place name from /distance autocomplete"
+            hint = (
+                ", ".join(exc.suggestions)
+                or "try a place name from /distance autocomplete"
+            )
             await interaction.followup.send(
                 f"Unknown place `{exc.spec}`. Closest matches: {hint}", ephemeral=True
             )
@@ -79,7 +86,9 @@ class DistanceCog(commands.Cog):
             value=f"{result['straight_km']:.1f} km (road is ×{result['detour']:.1f})",
             inline=True,
         )
-        embed.add_field(name="Route points", value=str(len(result["path"])), inline=True)
+        embed.add_field(
+            name="Route points", value=str(len(result["path"])), inline=True
+        )
         notes = [
             f"{side['name']} start is {side['snap_m']:.0f} m from the nearest road"
             for side in (result["origin"], result["destination"])

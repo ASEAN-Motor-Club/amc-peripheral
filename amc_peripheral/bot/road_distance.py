@@ -166,7 +166,9 @@ def resolve(spec: str) -> dict | None:
     if part:
         part.sort(key=lambda p: len(p["n"]))
         return part[0]
-    hit = difflib.get_close_matches(spec, sorted({p["n"] for p in places()}), n=1, cutoff=0.72)
+    hit = difflib.get_close_matches(
+        spec, sorted({p["n"] for p in places()}), n=1, cutoff=0.72
+    )
     if hit:
         for p in places():
             if p["n"] == hit[0]:
@@ -246,7 +248,11 @@ def distance(origin: str, destination: str) -> dict:
 
     return {
         "origin": {"name": a["n"], "kind": a["k"], "snap_m": round(d_snap_a / 100, 1)},
-        "destination": {"name": b["n"], "kind": b["k"], "snap_m": round(d_snap_b / 100, 1)},
+        "destination": {
+            "name": b["n"],
+            "kind": b["k"],
+            "snap_m": round(d_snap_b / 100, 1),
+        },
         "road_km": round(road_cm / 100000, 2) if road_cm is not None else None,
         "straight_km": round(straight_cm / 100000, 2),
         "detour": round(road_cm / straight_cm, 2) if road_cm and straight_cm else None,
