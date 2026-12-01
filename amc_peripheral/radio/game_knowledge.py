@@ -242,6 +242,33 @@ def _build_tools(game_knowledge_guide: str) -> list[dict]:
                 },
             },
         },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_road_distance",
+                "description": (
+                    "Driving distance between two Motor Town places along the "
+                    "game's road network. Use it for any 'how far is X from Y' or "
+                    "trip-length question instead of guessing from map "
+                    "coordinates: Jeju's roads run 1.5x-3x the straight line. "
+                    "Returns road km, straight-line km and the detour factor."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "origin": {
+                            "type": "string",
+                            "description": "Starting place name (e.g. 'Copper Mine #1', 'Jeju')",
+                        },
+                        "destination": {
+                            "type": "string",
+                            "description": "Destination place name (e.g. 'Steel Mill Steel Coil')",
+                        },
+                    },
+                    "required": ["origin", "destination"],
+                },
+            },
+        },
     ]
     return tools
 
@@ -521,6 +548,22 @@ async def _execute_tool(
                             formatted += f"- **{cmd_name}**: {description}\n"
                     formatted += "\n"
                 return formatted
+
+        elif name == "get_road_distance":
+            from amc_peripheral.bot import road_distance
+
+            origin = (args.get("origin") or "").strip()
+            destination = (args.get("destination") or "").strip()
+            if not origin or not destination:
+                return "Error: both 'origin' and 'destination' are required."
+            try:
+                result = await asyncio.to_thread(
+                    road_distance.distance, origin, destination
+                )
+            except road_distance.UnknownPlace as exc:
+                hint = ", ".join(exc.suggestions) or "try a different word"
+                return f"Unknown place '{exc.spec}'. Closest place names: {hint}."
+            return road_distance.format_result(result)
 
         return f"Unknown tool: {name}"
 

@@ -44,3 +44,26 @@ def test_unknown_place_raises_with_suggestions():
 def test_autocomplete_prefix():
     names = road_distance.search_names("copper")
     assert names and all("copper" in n.lower() for n in names)
+
+
+def test_parse_route_query_separators():
+    assert road_distance.parse_route_query("Copper Mine #1 to Steel Mill") == (
+        "Copper Mine #1",
+        "Steel Mill",
+    )
+    assert road_distance.parse_route_query("Jeju | Gangjung") == ("Jeju", "Gangjung")
+    assert road_distance.parse_route_query("-57000,-136000 -> Gapa") == (
+        "-57000,-136000",
+        "Gapa",
+    )
+    assert road_distance.parse_route_query("Jeju from Gangjung") == (
+        "Jeju",
+        "Gangjung",
+    )
+    assert road_distance.parse_route_query("Copper Mine #1") is None
+    assert road_distance.parse_route_query("") is None
+
+
+def test_format_result_shape():
+    text = road_distance.format_result(road_distance.distance("Biyang", "Gapa"))
+    assert "km by road" in text and "straight line" in text and "crow flight" in text

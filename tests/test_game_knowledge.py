@@ -150,10 +150,47 @@ async def test_build_tools_includes_all_tools():
 async def test_build_tools_empty_schema():
     """Test tools build with empty schema."""
     tools = _build_tools("")
-    assert len(tools) == 7  # lookup + list + save + remove + query + subsidies + commands
+    names = {t["function"]["name"] for t in tools}
+    assert names == {
+        "lookup_knowledge",
+        "lookup_vehicle",
+        "lookup_cargo",
+        "compare_vehicles",
+        "list_knowledge",
+        "save_knowledge",
+        "remove_knowledge",
+        "query_amc_database",
+        "get_current_subsidies",
+        "get_server_commands",
+        "get_road_distance",
+    }
 
 
 # --- _execute_tool tests ---
+
+
+@pytest.mark.asyncio
+async def test_execute_tool_get_road_distance():
+    """get_road_distance reports the road distance between two known places."""
+    result = await _execute_tool(
+        "get_road_distance",
+        {"origin": "Biyang", "destination": "Gapa"},
+        AsyncMock(),
+    )
+    assert "km by road" in result
+    assert "straight line" in result
+
+
+@pytest.mark.asyncio
+async def test_execute_tool_get_road_distance_unknown_place():
+    """An unresolvable place returns suggestions, not an exception."""
+    result = await _execute_tool(
+        "get_road_distance",
+        {"origin": "nowhere place", "destination": "Gapa"},
+        AsyncMock(),
+    )
+    assert "Unknown place 'nowhere place'" in result
+    assert "Closest place names" in result
 
 
 @pytest.mark.asyncio

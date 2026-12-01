@@ -258,3 +258,55 @@ def distance(origin: str, destination: str) -> dict:
         "detour": round(road_cm / straight_cm, 2) if road_cm and straight_cm else None,
         "path": path,
     }
+
+
+# `distance <A> to <B>` style queries, shared by the `run` tool and the cog
+_ROUTE_SEPARATORS = (" -> ", " to ", "|", " from ", " ==> ", " => ")
+
+
+def parse_route_query(query: str) -> tuple[str, str] | None:
+    """Split a natural 'A to B' distance query into two place specs.
+
+    Returns None when no separator is present. Coordinates contain commas, so
+    commas are deliberately not treated as separators.
+    """
+    text = (query or "").strip()
+    if not text:
+        return None
+    low = text.lower()
+    best = None
+    for sep in _ROUTE_SEPARATORS:
+        idx = low.find(sep)
+        if idx > 0 and (best is None or idx < best[0]):
+            best = (idx, sep)
+    if best is None:
+        return None
+    idx, sep = best
+    left = text[:idx].strip(" ,")
+    right = text[idx + len(sep) :].strip(" ,")
+    if not left or not right:
+        return None
+    return left, right
+
+
+def format_result(result: dict) -> str:
+    """One-paragraph human/LLM summary of :func:`distance` output."""
+    if result["road_km"] is None:
+        return (
+            f"{result['origin']['name']} and {result['destination']['name']} are not "
+            f"connected by road (straight line {result['straight_km']:.1f} km)."
+        )
+    text = (
+        f"{result['origin']['name']} -> {result['destination']['name']}: "
+        f"{result['road_km']:.1f} km by road "
+        f"(straight line {result['straight_km']:.1f} km, "
+        f"road is {result['detour']:.1f}x the crow flight)."
+    )
+    far = [
+        f"{side['name']} is {side['snap_m']:.0f} m from the nearest road"
+        for side in (result["origin"], result["destination"])
+        if side["snap_m"] > 500
+    ]
+    if far:
+        text += " Note: " + "; ".join(far) + "."
+    return text
