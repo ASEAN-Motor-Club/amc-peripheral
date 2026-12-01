@@ -3,6 +3,7 @@ import logging
 import asyncio
 import time
 import discord
+from contextvars import ContextVar
 from datetime import datetime, timedelta, time as dt_time
 from zoneinfo import ZoneInfo
 from io import BytesIO
@@ -21,6 +22,9 @@ from amc_peripheral.settings import (
     BOT_MAX_ITERATIONS,
     ASK_BOT_CHANNEL_ID,
     RADIO_API_PORT,
+    SANDBOX_API_URL,
+    SANDBOX_API_TOKEN,
+    SANDBOX_TIMEOUT_SECONDS,
 )
 from amc_peripheral.bot.ai_models import (
     ModerationResponse,
@@ -35,6 +39,7 @@ from amc_peripheral.bot import wiki_kb
 from amc_peripheral.bot import backend_db
 from amc_peripheral.bot import motorpedia
 from amc_peripheral.bot import road_distance
+from amc_peripheral.bot import sandbox as sandbox_client
 from amc_peripheral.memory.storage import MemoryStorage
 from amc_peripheral.memory.player_index import PlayerIndex
 from amc_peripheral.wiki.memory import MemoryStore
@@ -52,6 +57,12 @@ from amc_peripheral.wiki import (
 # --- Cog Implementation ---
 
 log = logging.getLogger(__name__)
+
+# Artifacts (charts/files) produced by exec_code during the CURRENT reply. A
+# ContextVar keeps concurrent replies from mixing each other's attachments.
+_PENDING_ARTIFACTS: ContextVar[list | None] = ContextVar(
+    "annie_pending_artifacts", default=None
+)
 
 
 class KnowledgeCog(commands.Cog):
@@ -105,6 +116,9 @@ class KnowledgeCog(commands.Cog):
         # API response cache for tool calls
         self._api_cache: dict[str, tuple[float, str]] = {}
         self._api_cache_ttl = 300  # 5 minutes
+
+        # Code-execution sandbox client, built on first use when configured.
+        self._sandbox_client = None
 
     async def cog_load(self):
         # Initialize long-term memory storage
@@ -286,8 +300,10 @@ class KnowledgeCog(commands.Cog):
         generic=False,
         interaction=None,
         player_id=None,
+        allow_code_execution=False,
     ):
         now = datetime.now(self.local_tz)
+        _PENDING_ARTIFACTS.set([])
 
         KNOWLEDGE_MAX_CHARS = 20000
 
@@ -344,7 +360,7 @@ class KnowledgeCog(commands.Cog):
             system_message += f"\n\n## Standing Memory\n{memory_self}"
 
         model = DEFAULT_AI_MODEL
-        tools = self._get_shared_tool_definitions()
+        tools = self._get_shared_tool_definitions(discord=allow_code_execution)
 
         # Inject economy tools if user has Financial Minister role
         from amc_peripheral.settings import FINANCIAL_MINISTER_ROLE_ID
@@ -457,12 +473,12 @@ class KnowledgeCog(commands.Cog):
 
     # --- Agentic Loop Infrastructure ---
 
-    def _get_shared_tool_definitions(self) -> list[dict]:
+    def _get_shared_tool_definitions(self, *, discord: bool = True) -> list[dict]:
         """Return consolidated tool definitions for the LLM.
 
         3 tools instead of ~12: run (data queries), wiki (knowledge), discord (admin actions).
         """
-        return [
+        tools = [
             {
                 "type": "function",
                 "function": {
@@ -710,6 +726,53 @@ class KnowledgeCog(commands.Cog):
                 },
             },
         ]
+        # exec_code is Discord-only: its artifacts are attached to a Discord reply
+        # and the in-game path has no channel to deliver them to.
+        if SANDBOX_API_URL and discord:
+            tools.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "exec_code",
+                        "description": "Run a short Python or bash program in an "
+                        "isolated, ephemeral sandbox VM (about 10s limit). Use it for "
+                        "calculations, data processing and charts instead of doing "
+                        "arithmetic in your head. The sandbox has NO internet access "
+                        "and each call starts from an empty /workspace; pass data in "
+                        "via 'files'. Python has the stdlib plus numpy, matplotlib, "
+                        "pillow and sympy. Write a chart to /workspace/out/<name>.png "
+                        "(or .svg/.csv/.txt) and it is attached to your Discord reply. "
+                        "Print results with print().",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "language": {
+                                    "type": "string",
+                                    "enum": ["python", "bash"],
+                                    "description": "Language to run (default python)",
+                                },
+                                "code": {
+                                    "type": "string",
+                                    "description": "The program to run (max 16 KiB)",
+                                },
+                                "timeout_s": {
+                                    "type": "integer",
+                                    "description": "Wall-clock limit in seconds, 1-15 (default 10)",
+                                },
+                                "files": {
+                                    "type": "object",
+                                    "description": "filename -> text content, written "
+                                    "into /workspace before the run (e.g. JSON data "
+                                    "you fetched with another tool)",
+                                    "additionalProperties": {"type": "string"},
+                                },
+                            },
+                            "required": ["code"],
+                        },
+                    },
+                }
+            )
+        return tools
 
     async def _call_llm_with_tools(
         self,
@@ -1007,6 +1070,9 @@ class KnowledgeCog(commands.Cog):
             elif function_name == "memory":
                 return await self._execute_memory(arguments)
 
+            elif function_name == "exec_code":
+                return await self._execute_code(arguments, player_id=player_id)
+
             elif function_name == "queue_playlist":
                 return await self._execute_queue_playlist(
                     arguments, interaction=interaction, player_id=player_id
@@ -1050,6 +1116,55 @@ class KnowledgeCog(commands.Cog):
         except Exception as e:
             log.error(f"Tool execution error ({function_name}): {e}", exc_info=True)
             return json.dumps({"error": f"Tool execution failed: {str(e)}"})
+
+    def _get_sandbox_client(self):
+        """Lazily build the sandbox client; None when the sandbox is not configured."""
+        if not SANDBOX_API_URL:
+            return None
+        if self._sandbox_client is None:
+            self._sandbox_client = sandbox_client.SandboxClient(
+                SANDBOX_API_URL,
+                SANDBOX_API_TOKEN,
+                timeout_s=SANDBOX_TIMEOUT_SECONDS,
+            )
+        return self._sandbox_client
+
+    def _take_pending_artifacts(self) -> list[discord.File]:
+        """Return (and clear) the artifacts produced during the last reply."""
+        artifacts = _PENDING_ARTIFACTS.get() or []
+        _PENDING_ARTIFACTS.set([])
+        return artifacts
+
+    async def _execute_code(
+        self, arguments: dict, player_id: Optional[str] = None
+    ) -> str:
+        """Run code in the Firecracker sandbox and queue any artifacts."""
+        client = self._get_sandbox_client()
+        if client is None:
+            return "Code execution is not available right now."
+        try:
+            request = sandbox_client.request_from_arguments(arguments)
+        except Exception as exc:  # noqa: BLE001 - surface the reason to the model
+            return f"Code execution rejected: {exc}"
+        try:
+            response = await client.execute(request, user_key=player_id or "anonymous")
+        except sandbox_client.SandboxRateLimited as exc:
+            return str(exc)
+        except sandbox_client.SandboxBusy as exc:
+            return str(exc)
+        except sandbox_client.SandboxUnavailable as exc:
+            log.warning(f"Sandbox unavailable: {exc}")
+            return "The code sandbox is unavailable right now. Try again later."
+        except Exception as exc:  # noqa: BLE001 - never break the cog on sandbox errors
+            log.error(f"Sandbox execution error: {exc}", exc_info=True)
+            return "The code sandbox failed unexpectedly."
+
+        pending = _PENDING_ARTIFACTS.get()
+        for artifact in sandbox_client.artifacts_from_response(response):
+            if pending is None:
+                break
+            pending.append(discord.File(BytesIO(artifact.data), filename=artifact.name))
+        return sandbox_client.format_result(response)
 
     async def _execute_queue_playlist(
         self,
@@ -1618,9 +1733,13 @@ class KnowledgeCog(commands.Cog):
             generic=True,
             interaction=interaction,
             player_id=str(interaction.user.id),
+            allow_code_execution=True,
         )
+        artifacts = self._take_pending_artifacts()
         for line in split_markdown(ans):
             await interaction.followup.send(line)
+        if artifacts:
+            await interaction.followup.send(files=artifacts)
 
         task = asyncio.create_task(self._store_bot_interaction(
             player_id=str(interaction.user.id),
@@ -2234,9 +2353,13 @@ class KnowledgeCog(commands.Cog):
                     prev,
                     generic=is_mentioned,  # Use generic mode outside #ask-bot
                     player_id=str(message.author.id),
+                    allow_code_execution=True,
                 )
+            artifacts = self._take_pending_artifacts()
             for line in split_markdown(ans):
                 await message.reply(line, mention_author=False)
+            if artifacts:
+                await message.channel.send(files=artifacts)
 
             task = asyncio.create_task(self._store_bot_interaction(
                 player_id=str(message.author.id),

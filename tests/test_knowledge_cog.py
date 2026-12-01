@@ -129,8 +129,16 @@ async def test_ai_helper_discord_shared_tool_definitions():
     assert "tools" in call_args.kwargs
     tools = call_args.kwargs["tools"]
     tool_names = [t["function"]["name"] for t in tools]
-    # Shared agentic toolset: wiki/run/discord/memory + interim send_message
-    assert tool_names == ["run", "wiki", "discord", "memory", "send_message"]
+    # Shared agentic toolset: run/wiki/discord/memory + queue_playlist + interim
+    # send_message. exec_code only appears when SANDBOX_API_URL is configured.
+    assert tool_names == [
+        "run",
+        "wiki",
+        "discord",
+        "memory",
+        "send_message",
+        "queue_playlist",
+    ]
     assert result == "The current song is Test Song by Test Artist."
 
 

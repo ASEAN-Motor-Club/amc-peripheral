@@ -77,6 +77,12 @@
           });
         };
 
+        # Firecracker guest artifacts for the Annie code sandbox.
+        sandboxImages = import ./nix/firecracker-image.nix {
+          inherit lib pkgs;
+          sandboxSource = ./amc_peripheral/sandbox;
+        };
+
         pythonSet =
           (pkgs.callPackage inputs.pyproject-nix.build.packages {
             python = pkgs.python312;
@@ -137,9 +143,15 @@
           };
 
         packages.default = pythonSet.mkVirtualEnv "amc-peripheral-env" workspace.deps.default;
+        # Annie sandbox guest images (kernel + read-only rootfs). Build these on
+        # the host that runs the sandbox (bare metal, with /dev/kvm).
+        packages.annie-sandbox-kernel = sandboxImages.kernel;
+        packages.annie-sandbox-rootfs = sandboxImages.rootfs;
       };
 
       flake = {
+        nixosModules.sandbox = import ./nix/annie-sandbox.nix;
+
         nixosModules.default = {
           config,
           lib,
