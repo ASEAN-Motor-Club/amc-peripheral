@@ -163,6 +163,7 @@ async def test_build_tools_empty_schema():
         "get_current_subsidies",
         "get_server_commands",
         "get_road_distance",
+        "plan_route",
     }
 
 

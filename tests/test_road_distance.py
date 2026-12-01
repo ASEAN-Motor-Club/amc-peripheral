@@ -67,3 +67,53 @@ def test_parse_route_query_separators():
 def test_format_result_shape():
     text = road_distance.format_result(road_distance.distance("Biyang", "Gapa"))
     assert "km by road" in text and "straight line" in text and "crow flight" in text
+
+
+def test_plan_is_optimal_against_brute_force():
+    """Held-Karp must match exhaustive search on the same distance matrix."""
+    import itertools
+
+    stops = ["Jeju", "Aewol", "Hallim", "1100 Rest Area", "Seongsan", "Ara"]
+    result = road_distance.plan(stops)
+    by_name = {s: road_distance.resolve(s) for s in stops}
+
+    best = min(
+        sum(
+            road_distance._pair_km(by_name[o[i]], by_name[o[i + 1]])
+            for i in range(len(o) - 1)
+        )
+        for o in [("Jeju",) + p for p in itertools.permutations(stops[1:])]
+    )
+    assert result["total_km"] == pytest.approx(best, abs=0.05)
+    assert result["order"][0] == "Jeju"
+    assert result["method"] == "exact"
+    assert len(result["legs"]) == len(stops) - 1
+
+
+def test_plan_loop_adds_return_leg():
+    stops = ["Jeju", "Aewol", "Hallim"]
+    open_run = road_distance.plan(stops)
+    loop = road_distance.plan(stops, loop=True)
+    assert len(loop["legs"]) == len(open_run["legs"]) + 1
+    assert loop["legs"][-1]["to"] == "Jeju"
+    assert loop["total_km"] > open_run["total_km"]
+
+
+def test_plan_rejects_unknown_stop():
+    with pytest.raises(road_distance.UnknownPlace):
+        road_distance.plan(["Jeju", "nowhere place"])
+
+
+def test_plan_parser():
+    assert road_distance.parse_plan_query("Jeju, Aewol, Hallim") == (
+        ["Jeju", "Aewol", "Hallim"],
+        False,
+    )
+    assert road_distance.parse_plan_query("Jeju, Aewol round trip") == (
+        ["Jeju", "Aewol"],
+        True,
+    )
+    assert road_distance.parse_plan_query("Jeju then Aewol then Hallim loop") == (
+        ["Jeju", "Aewol", "Hallim"],
+        True,
+    )

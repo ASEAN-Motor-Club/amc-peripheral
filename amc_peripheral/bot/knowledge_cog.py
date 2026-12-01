@@ -477,6 +477,7 @@ class KnowledgeCog(commands.Cog):
                                    "motorpedia <topic> (in-game help/encyclopedia article, e.g. 'town policy' or 'fuel management'), "
                                    "location <place> (map/delivery-point name → its 3D coordinates; answers 'where is X', e.g. 'location Oji Drilling'), " \
                                    "distance <A> to <B> (driving distance along the game's roads between two places, e.g. 'distance Copper Mine #1 to Steel Mill Steel Coil' — use this for any 'how far is X from Y' or trip-length question instead of guessing; roads run 1.5-3x the straight line), " \
+                                   "plan <A>, <B>, <C> [, ...] [loop] (best visiting ORDER for several stops — traveling salesman on the road graph — use it for 'plan a run/supply loop', e.g. 'plan Jeju, Aewol, Hallim, Ara'; add 'loop' for a round trip), " \
                                    "song (currently playing). "
                                    "Example: 'vehicle Tronko' returns specs.",
                     "parameters": {
@@ -1266,6 +1267,22 @@ class KnowledgeCog(commands.Cog):
                 indent=2,
             )
 
+        elif verb == "plan":
+            stops, want_loop = road_distance.parse_plan_query(args)
+            if len(stops) < 2:
+                return (
+                    "Error: plan needs at least two stops. Usage: "
+                    "plan Jeju, Aewol, Hallim, Ara [loop]"
+                )
+            try:
+                result = await asyncio.to_thread(road_distance.plan, stops, want_loop)
+            except road_distance.UnknownPlace as exc:
+                hint = ", ".join(exc.suggestions) or "try a shorter or different word"
+                return f"Unknown place '{exc.spec}'. Closest place names: {hint}."
+            except ValueError as exc:
+                return f"Error: {exc}"
+            return road_distance.format_plan(result)
+
         elif verb == "distance":
             route = road_distance.parse_route_query(args)
             if not route:
@@ -1316,7 +1333,7 @@ class KnowledgeCog(commands.Cog):
                 f"Error: Unknown command '{verb}'. "
                 f"Available: vehicle, cargo, part, deliverypoint, cargospace, cargotype, "
                 f"compare, subsidies, commands, song, server, motorpedia, player, history, "
-                f"location, distance, search"
+                f"location, distance, plan, search"
             )
 
     async def _execute_wiki(self, arguments: dict, player_id: Optional[str] = None) -> str:

@@ -296,6 +296,30 @@ def parse_route_query(query: str) -> tuple[str, str] | None:
     return left, right
 
 
+def parse_plan_query(query: str) -> tuple[list[str], bool]:
+    """Split "A, B, C [loop]" into stops plus a round-trip flag.
+
+    Accepts comma lists, "A then B", "A and B", and the suffix keywords
+    ``loop`` / ``round trip`` / ``and back``.
+    """
+    text = (query or "").strip()
+    loop = False
+    low = text.lower()
+    for suffix in (" round trip", " loop", " and back"):
+        if low.endswith(suffix):
+            loop = True
+            text = text[: -len(suffix)].strip()
+            low = text.lower()
+            break
+    parts = [p.strip() for p in text.split(",") if p.strip()]
+    if len(parts) == 1:
+        for sep in (" then ", " and "):
+            if sep in low:
+                parts = [p.strip() for p in text.split(sep) if p.strip()]
+                break
+    return parts, loop
+
+
 def format_result(result: dict) -> str:
     """One-paragraph human/LLM summary of :func:`distance` output."""
     if result["road_km"] is None:
@@ -317,3 +341,193 @@ def format_result(result: dict) -> str:
     if far:
         text += " Note: " + "; ".join(far) + "."
     return text
+
+
+# ------------------------------------------------------------------- routing
+_EXACT_TSP_LIMIT = 11  # Held-Karp is 2^n*n^2; 11 stops ~ 250k states, still <1 s
+
+
+def _pair_km(a: dict, b: dict) -> float:
+    """Road distance between two resolved places, memoised per process."""
+    key = (round(a["x"], 1), round(a["y"], 1), round(b["x"], 1), round(b["y"], 1))
+    cached = _PAIR_CACHE.get(key)
+    if cached is not None:
+        return cached
+    g = graph()
+    na, _ = snap(g, a["x"], a["y"])
+    nb, _ = snap(g, b["x"], b["y"])
+    cm, _path = dijkstra(g, na, nb)
+    km = cm / 100000 if cm is not None else float("inf")
+    _PAIR_CACHE[key] = km
+    return km
+
+
+_PAIR_CACHE: dict[tuple, float] = {}
+
+
+def _held_karp(mat: list[list[float]], loop: bool) -> tuple[float, list[int]]:
+    """Exact shortest Hamiltonian path (start = 0) or tour, n <= 11."""
+    n = len(mat)
+    INF = float("inf")
+    # dp[mask][j] = shortest path 0 -> ... -> j visiting exactly `mask`
+    dp = [[INF] * n for _ in range(1 << n)]
+    parent = [[-1] * n for _ in range(1 << n)]
+    dp[1][0] = 0.0
+    for mask in range(1 << n):
+        if not mask & 1:
+            continue
+        for j in range(n):
+            if not mask & (1 << j) or dp[mask][j] == INF:
+                continue
+            for k in range(1, n):
+                if mask & (1 << k):
+                    continue
+                nm = mask | (1 << k)
+                cand = dp[mask][j] + mat[j][k]
+                if cand < dp[nm][k]:
+                    dp[nm][k] = cand
+                    parent[nm][k] = j
+    full = (1 << n) - 1
+    if loop:
+        best, last = INF, -1
+        for j in range(1, n):
+            if dp[full][j] == INF:
+                continue
+            cand = dp[full][j] + mat[j][0]
+            if cand < best:
+                best, last = cand, j
+    else:
+        best, last = INF, -1
+        for j in range(1, n):
+            if dp[full][j] < best:
+                best, last = dp[full][j], j
+
+    order = []
+    mask, j = full, last
+    while j != -1:
+        order.append(j)
+        pj = parent[mask][j]
+        mask ^= 1 << j
+        j = pj
+    order.reverse()
+    return best, order
+
+
+def _nearest_neighbour(mat: list[list[float]], loop: bool) -> list[int]:
+    n = len(mat)
+    unvisited = set(range(1, n))
+    order = [0]
+    cur = 0
+    while unvisited:
+        nxt = min(unvisited, key=lambda k: mat[cur][k])
+        order.append(nxt)
+        unvisited.discard(nxt)
+        cur = nxt
+    return order
+
+
+def _tour_len(mat: list[list[float]], order: list[int], loop: bool) -> float:
+    total = sum(mat[order[i]][order[i + 1]] for i in range(len(order) - 1))
+    if loop and len(order) > 1:
+        total += mat[order[-1]][order[0]]
+    return total
+
+
+def _two_opt(mat: list[list[float]], order: list[int], loop: bool) -> list[int]:
+    """2-opt on a path (loop=False) or a tour (loop=True)."""
+    best = order[:]
+    best_len = _tour_len(mat, best, loop)
+    improved = True
+    while improved:
+        improved = False
+        n = len(best)
+        for i in range(0, n - 1):
+            for j in range(i + 2, n + 1):
+                if loop and j == n and i == 0:
+                    continue
+                cand = best[:i] + best[i:j][::-1] + best[j:]
+                cand_len = _tour_len(mat, cand, loop)
+                if cand_len < best_len - 1e-9:
+                    best, best_len = cand, cand_len
+                    improved = True
+    return best
+
+
+def plan(stops: list[str], loop: bool = False, start: str | None = None) -> dict:
+    """Best visiting order for several places (traveling salesman on the road graph).
+
+    Exact Held-Karp up to 11 stops; nearest-neighbour + 2-opt above that (metric
+    TSP, so within a few percent). ``loop`` returns a round trip to the start.
+    """
+    if not stops:
+        raise ValueError("need at least one stop")
+    if start:
+        stops = [start] + [s for s in stops if s.lower() != start.lower()]
+    if len(stops) < 2:
+        raise ValueError("need at least two places to plan a route")
+
+    resolved = []
+    for spec in stops:
+        p = resolve(spec)
+        if p is None:
+            raise UnknownPlace(spec, search_names(spec, 5))
+        resolved.append(p)
+    # de-duplicate identical points (a stop listed twice is not a detour)
+    seen: set[tuple[float, float]] = set()
+    uniq = []
+    for p in resolved:
+        k = (round(p["x"], 1), round(p["y"], 1))
+        if k in seen:
+            continue
+        seen.add(k)
+        uniq.append(p)
+    resolved = uniq
+    if len(resolved) < 2:
+        raise ValueError("all stops resolve to the same place")
+
+    n = len(resolved)
+    mat = [
+        [0.0 if i == j else _pair_km(resolved[i], resolved[j]) for j in range(n)]
+        for i in range(n)
+    ]
+
+    if n <= _EXACT_TSP_LIMIT:
+        total, order = _held_karp(mat, loop)
+        method = "exact"
+    else:
+        order = _two_opt(mat, _nearest_neighbour(mat, loop), loop)
+        total = _tour_len(mat, order, loop)
+        method = "2-opt"
+
+    legs = []
+    for i in range(len(order) - 1):
+        a, b = resolved[order[i]], resolved[order[i + 1]]
+        legs.append(
+            {"from": a["n"], "to": b["n"], "km": round(mat[order[i]][order[i + 1]], 2)}
+        )
+    if loop:
+        a, b = resolved[order[-1]], resolved[order[0]]
+        legs.append(
+            {"from": a["n"], "to": b["n"], "km": round(mat[order[-1]][order[0]], 2)}
+        )
+
+    return {
+        "order": [resolved[i]["n"] for i in order],
+        "legs": legs,
+        "total_km": round(total, 2),
+        "loop": loop,
+        "method": method,
+    }
+
+
+def format_plan(result: dict) -> str:
+    """One-paragraph summary of :func:`plan` output."""
+    legs = "; ".join(
+        f"{leg['from']} -> {leg['to']} {leg['km']:.1f} km" for leg in result["legs"]
+    )
+    kind = "round trip" if result["loop"] else "one-way run"
+    return (
+        f"Best {kind}: {' -> '.join(result['order'])}"
+        f"{' -> ' + result['order'][0] if result['loop'] else ''} "
+        f"= {result['total_km']:.1f} km total ({result['method']} order). Legs: {legs}."
+    )
