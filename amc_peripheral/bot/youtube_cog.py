@@ -19,6 +19,8 @@ from ..settings import (
     DEFAULT_AI_MODEL,
     OFF_TOPIC_CHANNEL_ID,
     OPENAI_API_KEY_OPENROUTER,
+    YOUTUBE_ANALYSIS_WEB_RESULTS,
+    YOUTUBE_ANALYSIS_WEB_SEARCH,
 )
 from .ai_models import ContentTriageResult
 from .youtube_transcript import get_youtube_transcript
@@ -65,6 +67,54 @@ def _format_analysis_header(triage: ContentTriageResult) -> str:
         f"**Speaker Confidence on Dubious Claims:** {_score_bar(triage.confidence)} ({triage.confidence}/10)\n"
         f"**Information Quality:** {_score_bar(triage.info_quality)} ({triage.info_quality}/10)\n"
     )
+
+
+def _get_field(obj, key: str):
+    """Read a field off an openai SDK model, a plain dict, or a mock.
+
+    OpenRouter puts citations in `message.annotations`; the SDK may surface
+    unmodelled keys through `model_extra` instead, so check both.
+    """
+    if isinstance(obj, dict):
+        return obj.get(key)
+    value = getattr(obj, key, None)
+    if value is not None:
+        return value
+    extra = getattr(obj, "model_extra", None)
+    if isinstance(extra, dict):
+        return extra.get(key)
+    return None
+
+
+def extract_citations(response_message) -> list[dict[str, str]]:
+    """Pull web-search citations off an OpenRouter chat completion message.
+
+    The `web` plugin returns OpenAI-style `url_citation` annotations. Returns a
+    de-duplicated, order-preserving list of {"url", "title"} dicts.
+    """
+    annotations = _get_field(response_message, "annotations") or []
+    citations: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for annotation in annotations:
+        if _get_field(annotation, "type") != "url_citation":
+            continue
+        citation = _get_field(annotation, "url_citation")
+        if citation is None:
+            continue
+        url = _get_field(citation, "url")
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        citations.append({"url": url, "title": _get_field(citation, "title") or url})
+    return citations
+
+
+def _format_sources(citations: list[dict[str, str]]) -> str:
+    """Render cited web sources as a markdown list."""
+    if not citations:
+        return ""
+    lines = "\n".join(f"- [{c['title']}]({c['url']})" for c in citations)
+    return f"### 🌐 Sources Consulted\n{lines}"
 
 
 class YouTubeCog(commands.Cog):
@@ -237,7 +287,11 @@ class YouTubeCog(commands.Cog):
     async def _critical_analysis(
         self, title: str, transcript: str, triage: ContentTriageResult
     ) -> str:
-        """Produce a critical analysis with fact-checks and nuance."""
+        """Produce a critical analysis with fact-checks and nuance.
+
+        Grounded in live web search results via OpenRouter's `web` plugin, so
+        the fact-check cites real sources instead of the model's priors.
+        """
         topics_list = "\n".join(f"- {t}" for t in triage.topics)
 
         analysis_prompt = (
@@ -248,7 +302,10 @@ class YouTubeCog(commands.Cog):
             f"Key claims/topics to examine:\n{topics_list}\n\n"
             f"Transcript:\n{transcript}\n\n"
             "Provide:\n"
-            "1. **Fact Check** — verify or dispute the key claims. Be specific.\n"
+            "1. **Fact Check** — verify or dispute the key claims using the web search "
+            "results provided with this request. Cite each source as a markdown link. "
+            "If the results do not cover a claim, say 'no source found' for it rather "
+            "than relying on memory.\n"
             "2. **Missing Nuance** — what perspectives, caveats, or context is the video leaving out?\n"
             "3. **Source Quality** — how reliable is this video as a source? "
             "Does the speaker cite sources? Are they an authority on the subject?\n"
@@ -256,12 +313,29 @@ class YouTubeCog(commands.Cog):
             "Be fair and balanced. Acknowledge what the video gets right, not just what it gets wrong."
         )
 
+        request_kwargs: dict = {}
+        if YOUTUBE_ANALYSIS_WEB_SEARCH:
+            request_kwargs["extra_body"] = {
+                "plugins": [{"id": "web", "max_results": YOUTUBE_ANALYSIS_WEB_RESULTS}]
+            }
+
         try:
             response = await self.openai_client.chat.completions.create(
                 model=DEFAULT_AI_MODEL,
                 messages=[{"role": "user", "content": analysis_prompt}],
+                **request_kwargs,
             )
-            return response.choices[0].message.content or "Analysis not available"
+            message = response.choices[0].message
+            text = message.content or "Analysis not available"
+
+            if YOUTUBE_ANALYSIS_WEB_SEARCH:
+                citations = extract_citations(message)
+                log.info(f"Critical analysis grounding: {len(citations)} citations")
+                sources = _format_sources(citations)
+                if sources:
+                    text = f"{text}\n\n{sources}"
+
+            return text
         except Exception as e:
             log.exception(f"Error in _critical_analysis: {e}")
             return f"❌ Failed to analyze video: {str(e)}"
