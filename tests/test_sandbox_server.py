@@ -288,6 +288,18 @@ class TestServer:
         with pytest.raises(V.SandboxError):
             S.create_app(FakePool(), "")  # type: ignore[arg-type]
 
+    def test_boot_args_mount_the_rootfs(self) -> None:
+        assert "root=/dev/vda ro" in V.BOOT_ARGS
+        assert "init=/sbin/init" in V.BOOT_ARGS
+        assert "pci=off" not in V.BOOT_ARGS
+
+    def test_env_token_is_stripped(self, monkeypatch) -> None:
+        monkeypatch.setenv("SANDBOX_ROOTFS_PATH", "/rootfs.ext4")
+        monkeypatch.setenv("SANDBOX_KERNEL_PATH", "/vmlinux")
+        monkeypatch.setenv("SANDBOX_API_TOKEN", "  secret\n")
+        app = S.build_from_env()
+        assert app["token"] == "secret"
+
     def test_config_from_env_requires_images(self, monkeypatch) -> None:
         monkeypatch.delenv("SANDBOX_ROOTFS_PATH", raising=False)
         monkeypatch.delenv("SANDBOX_KERNEL_PATH", raising=False)

@@ -35,8 +35,13 @@ logger = logging.getLogger(__name__)
 
 CID_MIN = 3
 CID_MAX = 65_000
+# ``root=`` is not injected by Firecracker — without it the kernel panics and
+# never mounts the (read-only) rootfs. The rootfs is the first virtio-blk device,
+# so it is /dev/vda. No ``pci=off``: virtio-pci (Firecracker >= 1.7) enumerates
+# the vsock and block devices without a hand-written virtio_mmio cmdline.
 BOOT_ARGS = (
-    "console=ttyS0 reboot=k panic=1 pci=off init=/sbin/init quiet random.trust_cpu=on"
+    "console=ttyS0 reboot=k panic=1 root=/dev/vda ro init=/sbin/init quiet "
+    "random.trust_cpu=on"
 )
 SNAPSHOT_BOOT_POLL_S = 0.025
 
@@ -353,8 +358,12 @@ class VMPool:
 
     async def close(self) -> None:
         self._closing = True
-        for task in list(self._warm_tasks):
+        pending = list(self._warm_tasks)
+        for task in pending:
             task.cancel()
+        if pending:
+            # A VM that was mid-boot still has to run its own destroy().
+            await asyncio.gather(*pending, return_exceptions=True)
         while not self._warm.empty():
             vm = self._warm.get_nowait()
             await vm.destroy()

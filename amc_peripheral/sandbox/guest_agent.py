@@ -59,7 +59,8 @@ except ImportError:  # pragma: no cover - guest rootfs layout
 
 USER_UID = 65534  # nobody
 USER_GID = 65534  # nogroup
-WORKSPACE_SIZE_BYTES = 32 * 1024 * 1024
+WORKSPACE_SIZE_MB = 32
+TMP_SIZE_MB = 16
 
 # Address-space cap. The VM has 256 MiB of RAM and no swap, which bounds RSS on
 # its own; RLIMIT_AS just needs to be generous enough for CPython plus numpy /
@@ -152,8 +153,8 @@ def execute_request(
     req.validate()
     root = Path(workdir)
     out_dir = root / "out"
-    (root / "tmp").mkdir(parents=True, exist_ok=True)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    for directory in (root, root / "tmp", out_dir, root / ".mpl"):
+        directory.mkdir(parents=True, exist_ok=True)
 
     for name, content in req.files.items():
         target = root / name
@@ -170,37 +171,48 @@ def execute_request(
         entry.write_text(req.code, encoding="utf-8")
         argv = ["/bin/sh", str(entry)]
 
+    # PID 1 creates everything as root; hand it to the unprivileged UID before
+    # the program starts or its writes to /workspace/out and TMPDIR fail EACCES.
+    if drop_privs:
+        _chown_tree(root)
+
     started = time.monotonic()
     timed_out = False
     exit_code = 0
-    stdout_text = ""
-    stderr_text = ""
 
-    proc = subprocess.Popen(
-        argv,
-        cwd=str(root),
-        env=_child_env(root),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        preexec_fn=_limits(drop_privs),
-        start_new_session=True,
-    )
-    try:
-        out, err = proc.communicate(timeout=req.timeout_s)
-        exit_code = proc.returncode or 0
-    except subprocess.TimeoutExpired:
-        timed_out = True
+    # Output goes to files, not pipes: a print loop then hits RLIMIT_FSIZE
+    # (8 MiB) instead of growing unbounded buffers in the guest's 256 MiB RAM.
+    stdout_path = root / ".stdout"
+    stderr_path = root / ".stderr"
+    with (
+        open(stdout_path, "wb") as out_fh,
+        open(stderr_path, "wb") as err_fh,
+    ):
+        proc = subprocess.Popen(
+            argv,
+            cwd=str(root),
+            env=_child_env(root),
+            stdin=subprocess.DEVNULL,
+            stdout=out_fh,
+            stderr=err_fh,
+            preexec_fn=_limits(drop_privs),
+            start_new_session=True,
+        )
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            proc.kill()
-        out, err = proc.communicate()
-        exit_code = -signal.SIGKILL
+            proc.wait(timeout=req.timeout_s)
+            exit_code = proc.returncode or 0
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                proc.kill()
+            proc.wait()
+            exit_code = -signal.SIGKILL
     duration_ms = int((time.monotonic() - started) * 1000)
 
-    stdout_text = _cap(out)
-    stderr_text = _cap(err)
+    stdout_text = _read_capped(stdout_path)
+    stderr_text = _read_capped(stderr_path)
 
     return ExecResponse(
         exit_code=exit_code,
@@ -212,10 +224,29 @@ def execute_request(
     )
 
 
-def _cap(raw: bytes | None) -> str:
-    if not raw:
+def _chown_tree(root: Path) -> None:
+    """Give the unprivileged sandbox UID ownership of the run directory."""
+    paths = [root]
+    for child in root.rglob("*"):
+        paths.append(child)
+    for path in paths:
+        try:
+            os.chown(path, USER_UID, USER_GID)
+        except OSError:  # pragma: no cover - defensive, e.g. exotic fs
+            continue
+
+
+def _read_capped(path: Path) -> str:
+    """Read at most MAX_OUTPUT_BYTES from ``path``, adding a truncation marker."""
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as fh:
+            raw = fh.read(MAX_OUTPUT_BYTES + 1)
+    except OSError:
         return ""
     text = raw.decode("utf-8", "replace")
+    if size <= MAX_OUTPUT_BYTES and len(raw) <= MAX_OUTPUT_BYTES:
+        return text
     return truncate_text(text, MAX_OUTPUT_BYTES)
 
 
@@ -226,25 +257,37 @@ def _serve_one(conn: socket.socket) -> None:
     send_frame(conn, resp.to_dict())
 
 
+def _listen() -> socket.socket:
+    """Bind the vsock listener (the guest kernel has no INET stack).
+
+    ``AF_INET`` is only constructed lazily, and only for local smoke tests, so a
+    ``CONFIG_INET=n`` guest never touches it.
+    """
+    try:
+        vsock = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)  # type: ignore[attr-defined]
+    except (AttributeError, OSError):
+        if not os.environ.get("SANDBOX_GUEST_DEV_INET"):
+            raise
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", VSOCK_PORT))
+        listener.listen(1)
+        return listener
+    try:
+        vsock.bind((socket.VMADDR_CID_ANY, VSOCK_PORT))  # type: ignore[attr-defined]
+        vsock.listen(1)
+    except OSError:
+        vsock.close()
+        raise
+    return vsock
+
+
 def main() -> int:  # pragma: no cover - exercised inside the microVM
     """Guest PID 1: mount pseudo-filesystems, serve exactly one request."""
     if os.geteuid() == 0:
         _mount_pseudo_fs()
-    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    # AF_VSOCK is only used inside the microVM; fall back for local smoke tests.
-    try:
-        vsock = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)  # type: ignore[attr-defined]
-    except (AttributeError, OSError):
-        vsock = None
-    if vsock is not None:
-        server.close()
-        vsock.bind((socket.VMADDR_CID_ANY, VSOCK_PORT))  # type: ignore[attr-defined]
-        vsock.listen(1)
-        conn, _ = vsock.accept()
-    else:
-        server.bind(("127.0.0.1", VSOCK_PORT))
-        server.listen(1)
-        conn, _ = server.accept()
+    listener = _listen()
+    conn, _ = listener.accept()
     try:
         _serve_one(conn)
     except ProtocolError as exc:
@@ -252,6 +295,7 @@ def main() -> int:  # pragma: no cover - exercised inside the microVM
         return 1
     finally:
         conn.close()
+        listener.close()
     return 0
 
 
@@ -259,15 +303,25 @@ def _mount_pseudo_fs() -> None:  # pragma: no cover - guest only
     import ctypes
 
     libc = ctypes.CDLL("libc.so.6", use_errno=True)
-    for source, target, fstype in (
-        ("proc", "/proc", "proc"),
-        ("sysfs", "/sys", "sysfs"),
-        ("devtmpfs", "/dev", "devtmpfs"),
-        ("tmpfs", "/tmp", "tmpfs"),
-        ("tmpfs", "/workspace", "tmpfs"),
-    ):
+    mounts = (
+        ("proc", "/proc", "proc", None),
+        ("sysfs", "/sys", "sysfs", None),
+        ("devtmpfs", "/dev", "devtmpfs", None),
+        ("tmpfs", "/tmp", "tmpfs", f"size={TMP_SIZE_MB}m"),
+        ("tmpfs", "/workspace", "tmpfs", f"size={WORKSPACE_SIZE_MB}m"),
+    )
+    for source, target, fstype, options in mounts:
         os.makedirs(target, exist_ok=True)
-        libc.mount(source.encode(), target.encode(), fstype.encode(), 0, None)
+        libc.mount(
+            source.encode(),
+            target.encode(),
+            fstype.encode(),
+            0,
+            options.encode() if options else None,
+        )
+    # Scratch space must be writable by the unprivileged sandbox UID.
+    os.chmod("/tmp", 0o1777)
+    os.chmod("/workspace", 0o777)
 
 
 if __name__ == "__main__":  # pragma: no cover

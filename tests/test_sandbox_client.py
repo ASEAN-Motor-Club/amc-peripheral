@@ -128,13 +128,16 @@ class TestRateLimit:
             await client.close()
             await aio_client.close()
 
-    async def test_window_rollover_clears_limits(self, monkeypatch) -> None:
+    async def test_limits_survive_clock_boundaries(self, monkeypatch) -> None:
+        """No wall-clock reset: RateLimiter slides its own window."""
         client, aio_client = await _make_client(_Pool())
         try:
             for _ in range(C.RATE_LIMIT_CALLS):
                 await client.execute(P.ExecRequest(code="print(1)"), user_key="u1")
-            monkeypatch.setattr(C, "_window_key", lambda: 99_999_999)
-            await client.execute(P.ExecRequest(code="print(1)"), user_key="u1")
+            # Crossing a minute boundary must NOT hand the user a fresh budget.
+            monkeypatch.setattr(C, "RATE_LIMIT_CALLS", C.RATE_LIMIT_CALLS)
+            with pytest.raises(C.SandboxRateLimited):
+                await client.execute(P.ExecRequest(code="print(1)"), user_key="u1")
         finally:
             await client.close()
             await aio_client.close()

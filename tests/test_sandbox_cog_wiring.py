@@ -41,6 +41,32 @@ class TestToolExposure:
         monkeypatch.setattr(KC, "SANDBOX_API_URL", "")
         assert "exec_code" not in tool_names(make_cog())
 
+    def test_exec_code_hidden_for_non_discord_paths(self, monkeypatch) -> None:
+        monkeypatch.setattr(KC, "SANDBOX_API_URL", "http://sandbox:7090")
+        cog = make_cog()
+        names = [
+            t["function"]["name"]
+            for t in cog._get_shared_tool_definitions(discord=False)
+        ]
+        assert "exec_code" not in names
+
+    async def test_helper_defaults_to_no_code_execution(self, monkeypatch) -> None:
+        """ai_helper_discord only exposes exec_code when the caller opts in."""
+        monkeypatch.setattr(KC, "SANDBOX_API_URL", "http://sandbox:7090")
+        cog = make_cog()
+        seen: dict = {}
+
+        async def fake_loop(messages, tools, model, **kwargs):
+            seen["tools"] = [t["function"]["name"] for t in tools]
+            return "ok"
+
+        monkeypatch.setattr(cog, "_call_llm_with_tools", fake_loop)
+        await cog.ai_helper_discord("p", "q", "")
+        assert "exec_code" not in seen["tools"]
+
+        await cog.ai_helper_discord("p", "q", "", allow_code_execution=True)
+        assert "exec_code" in seen["tools"]
+
     def test_exec_code_advertised_when_configured(self, monkeypatch) -> None:
         monkeypatch.setattr(KC, "SANDBOX_API_URL", "http://sandbox:7090")
         cog = make_cog()

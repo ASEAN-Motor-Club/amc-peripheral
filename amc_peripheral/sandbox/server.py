@@ -108,7 +108,9 @@ async def _cleanup(app: web.Application) -> None:
 
 
 def build_from_env() -> web.Application:
-    token = os.environ.get("SANDBOX_API_TOKEN", "")
+    # Strip defensively: the auth check strips the presented token, so a trailing
+    # newline from a secret file must not turn every request into a 401.
+    token = os.environ.get("SANDBOX_API_TOKEN", "").strip()
     pool = VMPool(config_from_env())
     app = create_app(pool, token)
     app.on_startup.append(_startup)

@@ -41,6 +41,7 @@
     CONFIG_VIRTIO=y
     CONFIG_VIRTIO_PCI=y
     CONFIG_VIRTIO_MMIO=y
+    CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
     CONFIG_VIRTIO_BLK=y
     CONFIG_VIRTIO_VSOCKETS=y
     CONFIG_VSOCKETS=y
@@ -71,6 +72,13 @@
       # No module sets: everything the guest needs is compiled in.
       extraMeta.branch = "6.1";
       configfile = pkgs.writeText "annie-sandbox-kernel.config" kernelConfig;
+    })
+    .overrideAttrs (old: {
+      # Firecracker boots an uncompressed ELF image; nixpkgs only installs the
+      # compressed bzImage, so publish vmlinux from the build tree alongside it.
+      postInstall = (old.postInstall or "") + ''
+        install -m444 vmlinux $out/vmlinux
+      '';
     });
 
   # Python + the scientific stack Annie is promised in the tool description.
@@ -97,11 +105,18 @@
     passthru.guestPython = guestPython;
   } ''
     stage=$TMPDIR/stage
-    mkdir -p "$stage"/{nix/store,opt/sandbox,sbin,proc,sys,dev,tmp,workspace/out,etc}
+    mkdir -p "$stage"/{nix/store,opt/sandbox,sbin,bin,usr/bin,proc,sys,dev,tmp,workspace/out,etc}
 
     while read -r p; do
       cp -a "$p" "$stage/nix/store/"
     done < ${closure}/store-paths
+
+    # busybox backs /bin/sh (used for language="bash") and the coreutils that
+    # guest_agent's PATH promises. Applets are relative symlinks inside the image.
+    install -m 0755 ${pkgs.busybox}/bin/busybox "$stage/bin/busybox"
+    for applet in sh ash ls cat cp mv rm mkdir rmdir ln sleep echo sed grep awk find head tail env id stat touch printf uname date true false; do
+      ln -sf busybox "$stage/bin/$applet"
+    done
 
     install -m 0644 ${sandboxSource}/protocol.py "$stage/opt/sandbox/protocol.py"
     install -m 0644 ${sandboxSource}/guest_agent.py "$stage/opt/sandbox/guest_agent.py"

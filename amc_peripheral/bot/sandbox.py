@@ -55,10 +55,6 @@ class SandboxArtifact:
     data: bytes
 
 
-def _window_key() -> int:
-    return int(datetime.datetime.now().timestamp() // RATE_LIMIT_PERIOD_S)
-
-
 class SandboxClient:
     """Thin async HTTP client with per-user rate limiting."""
 
@@ -78,7 +74,6 @@ class SandboxClient:
         self._session = session
         self._own_session = session is None
         self._limiters: dict[str, RateLimiter] = {}
-        self._window = _window_key()
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -92,11 +87,12 @@ class SandboxClient:
 
     # -- rate limiting -----------------------------------------------------
     def check_rate_limit(self, user_key: str) -> None:
-        """Raise ``SandboxRateLimited`` when the user is over budget."""
-        window = _window_key()
-        if window != self._window:
-            self._window = window
-            self._limiters.clear()
+        """Raise ``SandboxRateLimited`` when the user is over budget.
+
+        ``RateLimiter`` already slides its own 60 s window, so there is no
+        wall-clock boundary to reset here (resetting at :59 -> :00 would let a
+        user double their budget).
+        """
         limiter = self._limiters.setdefault(user_key, RateLimiter(RATE_LIMIT_CALLS, 1))
         allowed, wait = limiter.check()
         if not allowed:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import socket
 
 import pytest
 
@@ -13,6 +14,56 @@ from amc_peripheral.sandbox import protocol as P
 def run(tmp_path, code: str, language: str = "python", **kwargs):
     req = P.ExecRequest(language=language, code=code, **kwargs)
     return G.execute_request(req, tmp_path)
+
+
+class TestListener:
+    def test_prefers_vsock_and_never_touches_inet(self, monkeypatch) -> None:
+        """A CONFIG_INET=n guest kernel must never see an AF_INET socket."""
+        created: list[int] = []
+
+        class FakeSock:
+            def __init__(self, family, kind):
+                created.append(family)
+                if family == socket.AF_INET:
+                    raise AssertionError("AF_INET must not be constructed")
+                self.bound = None
+
+            def bind(self, addr):
+                self.bound = addr
+
+            def listen(self, backlog):
+                return None
+
+            def close(self):
+                return None
+
+        monkeypatch.setattr(G.socket, "socket", FakeSock)
+        monkeypatch.setitem(G.socket.__dict__, "AF_VSOCK", 40)
+        monkeypatch.setitem(G.socket.__dict__, "VMADDR_CID_ANY", 0xFFFFFFFF)
+        listener = G._listen()
+        assert isinstance(listener, FakeSock)
+        assert created == [40]
+
+    def test_vsock_unavailable_requires_dev_flag(self, monkeypatch) -> None:
+        class FakeSock:
+            def __init__(self, family, kind):
+                raise OSError("af not supported")
+
+            def close(self):
+                return None
+
+        monkeypatch.setattr(G.socket, "socket", FakeSock)
+        monkeypatch.setitem(G.socket.__dict__, "AF_VSOCK", 40)
+        monkeypatch.delenv("SANDBOX_GUEST_DEV_INET", raising=False)
+        with pytest.raises(OSError):
+            G._listen()
+
+    def test_missing_vsock_family_does_not_fall_back(self, monkeypatch) -> None:
+        """No AF_VSOCK at all (e.g. non-Linux) is an error, not a silent INET bind."""
+        monkeypatch.delitem(G.socket.__dict__, "AF_VSOCK", raising=False)
+        monkeypatch.delenv("SANDBOX_GUEST_DEV_INET", raising=False)
+        with pytest.raises(AttributeError):
+            G._listen()
 
 
 class TestExecuteRequest:
@@ -98,6 +149,12 @@ class TestExecuteRequest:
         resp = run(tmp_path, code, timeout_s=1)
         assert resp.timed_out is True
         assert resp.artifacts == []
+
+    def test_large_stderr_is_truncated_from_file(self, tmp_path) -> None:
+        code = "import sys; sys.stderr.write('e' * (64 * 1024))"
+        resp = run(tmp_path, code)
+        assert resp.stderr.endswith(P.TRUNCATION_MARKER)
+        assert len(resp.stderr.encode()) < 64 * 1024
 
     def test_large_output_is_truncated(self, tmp_path) -> None:
         code = "print('x' * (64 * 1024))"

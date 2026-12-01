@@ -300,6 +300,7 @@ class KnowledgeCog(commands.Cog):
         generic=False,
         interaction=None,
         player_id=None,
+        allow_code_execution=False,
     ):
         now = datetime.now(self.local_tz)
         _PENDING_ARTIFACTS.set([])
@@ -359,7 +360,7 @@ class KnowledgeCog(commands.Cog):
             system_message += f"\n\n## Standing Memory\n{memory_self}"
 
         model = DEFAULT_AI_MODEL
-        tools = self._get_shared_tool_definitions()
+        tools = self._get_shared_tool_definitions(discord=allow_code_execution)
 
         # Inject economy tools if user has Financial Minister role
         from amc_peripheral.settings import FINANCIAL_MINISTER_ROLE_ID
@@ -472,7 +473,7 @@ class KnowledgeCog(commands.Cog):
 
     # --- Agentic Loop Infrastructure ---
 
-    def _get_shared_tool_definitions(self) -> list[dict]:
+    def _get_shared_tool_definitions(self, *, discord: bool = True) -> list[dict]:
         """Return consolidated tool definitions for the LLM.
 
         3 tools instead of ~12: run (data queries), wiki (knowledge), discord (admin actions).
@@ -725,7 +726,9 @@ class KnowledgeCog(commands.Cog):
                 },
             },
         ]
-        if SANDBOX_API_URL:
+        # exec_code is Discord-only: its artifacts are attached to a Discord reply
+        # and the in-game path has no channel to deliver them to.
+        if SANDBOX_API_URL and discord:
             tools.append(
                 {
                     "type": "function",
@@ -1730,6 +1733,7 @@ class KnowledgeCog(commands.Cog):
             generic=True,
             interaction=interaction,
             player_id=str(interaction.user.id),
+            allow_code_execution=True,
         )
         artifacts = self._take_pending_artifacts()
         for line in split_markdown(ans):
@@ -2349,6 +2353,7 @@ class KnowledgeCog(commands.Cog):
                     prev,
                     generic=is_mentioned,  # Use generic mode outside #ask-bot
                     player_id=str(message.author.id),
+                    allow_code_execution=True,
                 )
             artifacts = self._take_pending_artifacts()
             for line in split_markdown(ans):
