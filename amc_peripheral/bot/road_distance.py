@@ -159,12 +159,19 @@ def resolve(spec: str) -> dict | None:
     low = (spec or "").strip().lower()
     if not low:
         return None
+
+    def _specificity(p: dict) -> tuple[float, int]:
+        # area polygons carry "a" (size); points have none and win ties
+        return (p.get("a", 0) or 0, len(p["n"]))
+
     for p in places():
         if p["n"].lower() == low:
-            return p
+            exact = [q for q in places() if q["n"].lower() == low]
+            exact.sort(key=_specificity)
+            return exact[0]
     part = [p for p in places() if low in p["n"].lower()]
     if part:
-        part.sort(key=lambda p: len(p["n"]))
+        part.sort(key=_specificity)
         return part[0]
     hit = difflib.get_close_matches(
         spec, sorted({p["n"] for p in places()}), n=1, cutoff=0.72
