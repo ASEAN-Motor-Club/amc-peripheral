@@ -168,16 +168,37 @@ class RadioDB:
             "discord_id = ?", [str(discord_id)], order_by="requested_at desc", limit=limit
         ))
 
-    def get_top_requested_songs(self, limit: int = 10) -> list[dict]:
-        """Get the most frequently requested songs."""
-        query = """
+    def get_top_requested_songs(
+        self,
+        limit: int = 10,
+        since: str | None = None,
+        exclude_requester: str | None = None,
+    ) -> list[dict]:
+        """Most frequently requested songs.
+
+        ``since`` bounds the window (ISO timestamp) and ``exclude_requester``
+        drops automated entries — DJ Annie's auto-queue writes a song_requests
+        row under her own name, which would otherwise dominate the list.
+        """
+        clauses: list[str] = []
+        params: list = []
+        if since:
+            clauses.append("requested_at >= ?")
+            params.append(since)
+        if exclude_requester:
+            clauses.append("COALESCE(requester_name, '') != ?")
+            params.append(exclude_requester)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limit)
+        query = f"""
             SELECT song_title, song_url, COUNT(*) as request_count
             FROM song_requests
+            {where}
             GROUP BY song_url, song_title
-            ORDER BY request_count DESC
+            ORDER BY request_count DESC, song_title ASC
             LIMIT ?
         """
-        return list(self.db.query(query, [limit]))
+        return list(self.db.query(query, params))
 
     def get_recent_requests(self, limit: int = 20) -> list[dict]:
         """Get the most recent song requests across all users."""

@@ -185,6 +185,38 @@ def test_record_play_dedupes_recent_same_title(db):
     assert db.get_top_played_songs(limit=1)[0]["play_count"] == 2
 
 
+def test_top_requested_since_window(db):
+    """The requested leaderboard supports an optional time window."""
+    from datetime import datetime, timedelta, timezone
+
+    db.add_request("1", "Old Song", "url_old", "User 1")
+    db.add_request("2", "New Song", "url_new", "User 2")
+    db.db.conn.execute(
+        "UPDATE song_requests SET requested_at = ? WHERE song_title = 'Old Song'",
+        [(datetime.now(timezone.utc) - timedelta(days=30)).isoformat()],
+    )
+    db.db.conn.commit()
+
+    since = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+    windowed = db.get_top_requested_songs(limit=10, since=since)
+    assert [row["song_title"] for row in windowed] == ["New Song"]
+    assert len(db.get_top_requested_songs(limit=10)) == 2
+
+
+def test_top_requested_excludes_auto_queue(db):
+    """DJ Annie's auto-queued rows are not member requests."""
+    db.add_request(None, "Annie Pick", "url_a", "DJ Annie")
+    db.add_request(None, "Annie Pick", "url_a", "DJ Annie")
+    db.add_request("9", "Member Pick", "url_m", "RealUser")
+
+    excluded = db.get_top_requested_songs(10, exclude_requester="DJ Annie")
+    assert [row["song_title"] for row in excluded] == ["Member Pick"]
+    assert excluded[0]["request_count"] == 1
+
+    # Without the exclusion her auto-queue dominates.
+    assert db.get_top_requested_songs(10)[0]["song_title"] == "Annie Pick"
+
+
 def test_get_top_played_songs_window(db):
     """The panel is 7-day; older airings must drop out of the windowed query."""
     from datetime import datetime, timedelta, timezone

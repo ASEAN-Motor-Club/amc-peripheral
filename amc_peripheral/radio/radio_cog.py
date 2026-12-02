@@ -821,6 +821,8 @@ class RadioCog(commands.Cog):
         self._last_played_title: str | None = None
         self._top_played_cache: list[dict] = []
         self._top_played_at: datetime | None = None
+        self._top_requested_cache: list[dict] = []
+        self._top_requested_at: datetime | None = None
         # Shared announcements store (same SQLite the amc-bot utils_cog uses)
         try:
             self._announcements_db = AnnouncementsDB()
@@ -5393,6 +5395,11 @@ Script:
     TOP_PLAYED_CACHE_SECONDS = 300.0
     TOP_PLAYED_TITLE_CHARS = 64
     TOP_PLAYED_WINDOW_DAYS = 7
+    # None = all-time most requested (the durable community-favourites list).
+    TOP_REQUESTED_WINDOW_DAYS: int | None = None
+    # DJ Annie's auto-queue writes song_requests rows under this name; they are
+    # not member requests and would otherwise dominate the requested list.
+    AUTO_QUEUE_REQUESTER = "DJ Annie"
 
     async def _record_play(self, folder: str, song_title: str) -> None:
         """Log one airing, deduped on the 10s metadata poll.
@@ -5418,6 +5425,13 @@ Script:
             return title
         return title[: cls.TOP_PLAYED_TITLE_CHARS - 1].rstrip() + "…"
 
+    @classmethod
+    def _leaderboard_description(cls, rows: list[dict], count_key: str, unit: str) -> str:
+        return "\n".join(
+            f"**{i}.** {cls._shorten_title(row['song_title'])} — {row[count_key]} {unit}"
+            for i, row in enumerate(rows, 1)
+        )
+
     async def _build_top_played_embed(self) -> discord.Embed | None:
         """Second embed on the now-playing message: Top 10 airplay, last 7 days."""
         now = datetime.now(timezone.utc)
@@ -5439,16 +5453,49 @@ Script:
                 log.warning(f"Top played query failed: {e}")
         if not self._top_played_cache:
             return None
-        lines = [
-            f"**{i}.** {self._shorten_title(row['song_title'])} — {row['play_count']} plays"
-            for i, row in enumerate(self._top_played_cache, 1)
-        ]
         embed = discord.Embed(
             title=f"🏆 Top 10 Played — last {self.TOP_PLAYED_WINDOW_DAYS} days",
-            description="\n".join(lines),
+            description=self._leaderboard_description(
+                self._top_played_cache, "play_count", "plays"
+            ),
             color=discord.Color.dark_gold(),
         )
         embed.set_footer(text="Airplay on AMC Radio over the past week")
+        return embed
+
+    async def _build_top_requested_embed(self) -> discord.Embed | None:
+        """Third embed: the community's most-requested tracks."""
+        now = datetime.now(timezone.utc)
+        since = (
+            (now - timedelta(days=self.TOP_REQUESTED_WINDOW_DAYS)).isoformat()
+            if self.TOP_REQUESTED_WINDOW_DAYS
+            else None
+        )
+        stale = (
+            self._top_requested_at is None
+            or (now - self._top_requested_at).total_seconds()
+            >= self.TOP_PLAYED_CACHE_SECONDS
+        )
+        if stale:
+            try:
+                rows = self.db.get_top_requested_songs(
+                    10, since=since, exclude_requester=self.AUTO_QUEUE_REQUESTER
+                )
+                if rows:
+                    self._top_requested_cache = rows
+                    self._top_requested_at = now
+            except Exception as e:
+                log.warning(f"Top requested query failed: {e}")
+        if not self._top_requested_cache:
+            return None
+        embed = discord.Embed(
+            title="🎤 Top 10 Requested",
+            description=self._leaderboard_description(
+                self._top_requested_cache, "request_count", "requests"
+            ),
+            color=discord.Color.blurple(),
+        )
+        embed.set_footer(text="Most requested by members, all time")
         return embed
 
     @tasks.loop(seconds=10)
@@ -5539,9 +5586,12 @@ Script:
         view = self._now_playing_view
 
         embeds = [embed]
-        top_played_embed = await self._build_top_played_embed()
-        if top_played_embed is not None:
-            embeds.append(top_played_embed)
+        for extra in (
+            await self._build_top_played_embed(),
+            await self._build_top_requested_embed(),
+        ):
+            if extra is not None:
+                embeds.append(extra)
 
         if self.embed_message_id:
             try:
