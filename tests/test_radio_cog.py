@@ -3252,3 +3252,57 @@ def test_annie_send_message_tool_defined(cog):
     assert any(
         t["function"]["name"] == "send_message" for t in cog._get_annie_tools()
     )
+
+
+@pytest.mark.asyncio
+async def test_record_play_only_on_track_change(cog):
+    """One play per airing, and only for music folders."""
+    await cog._record_play("cache", "Song A")
+    await cog._record_play("cache", "Song A")  # same track, next 10s poll
+    assert cog.db.get_top_played_songs(limit=5)[0]["play_count"] == 1
+
+    await cog._record_play("cache", "Song B")
+    assert len(cog.db.get_top_played_songs(limit=5)) == 2
+
+    # Jingles and talkshows/PSAs are not airplay.
+    await cog._record_play("jingles", "jingle0")
+    await cog._record_play("playlist", "player-rentals")
+    assert len(cog.db.get_top_played_songs(limit=5)) == 2
+
+
+@pytest.mark.asyncio
+async def test_build_top_played_embed(cog):
+    assert await cog._build_top_played_embed() is None
+
+    for title in ("Song A", "Song B", "Song C"):
+        cog.db.record_play(title)
+
+    embed = await cog._build_top_played_embed()
+    assert embed is not None
+    assert embed.title == "🏆 Top 10 Played — last 14 days"
+    assert "Song A" in embed.description and "1 play" in embed.description
+
+    # Long YouTube titles are shortened so all ten rows fit.
+    long_title = "A Very Long YouTube Title " * 5
+    assert len(RadioCog._shorten_title(long_title)) == RadioCog.TOP_PLAYED_TITLE_CHARS
+    assert RadioCog._shorten_title(long_title).endswith("…")
+
+
+@pytest.mark.asyncio
+async def test_build_top_requested_embed(cog):
+    assert await cog._build_top_requested_embed() is None
+
+    cog.db.add_request("1", "Popular Song", "url_p", "User 1")
+    cog.db.add_request("2", "Popular Song", "url_p", "User 2")
+    cog.db.add_request("3", "Rare Song", "url_r", "User 3")
+    # Auto-queued tracks must not appear as member requests.
+    cog.db.add_request(None, "Annie Auto Pick", "url_a", "DJ Annie")
+    cog.db.add_request(None, "Annie Auto Pick", "url_a", "DJ Annie")
+
+    embed = await cog._build_top_requested_embed()
+    assert embed is not None
+    assert embed.title == "🎤 Top 10 Requested — last 14 days"
+    assert "Popular Song" in embed.description
+    assert "2 requests" in embed.description
+    assert "Annie Auto Pick" not in embed.description
+

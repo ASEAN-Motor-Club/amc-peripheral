@@ -154,3 +154,108 @@ def test_add_news_no_audio(db):
     news = db.get_recent_news(limit=1)
     assert news[0]["audio_filename"] is None
     assert "Text-only" in news[0]["content"]
+
+
+def test_record_play_and_top_played(db):
+    """Airplay log: counts per title, most-played first, newest wins ties."""
+    assert db.record_play("Song A") is not None
+    assert db.record_play("Song B") is not None
+    assert db.record_play("Song C") is not None
+
+    top = db.get_top_played_songs(limit=10)
+    assert [row["song_title"] for row in top] == ["Song A", "Song B", "Song C"]
+    assert all(row["play_count"] == 1 for row in top)
+
+    # An empty/whitespace title is ignored rather than logged.
+    assert db.record_play("   ") is None
+
+    # limit is honoured
+    assert len(db.get_top_played_songs(limit=2)) == 2
+
+
+def test_record_play_dedupes_recent_same_title(db):
+    """The 10s metadata poll must not log the same airing repeatedly."""
+    assert db.record_play("Song A") is not None
+    assert db.record_play("Song A") is None  # inside the dedupe window
+
+    # A play older than the window is a genuine re-airing.
+    db.db.conn.execute("UPDATE song_plays SET played_at = '2020-01-01T00:00:00+00:00'")
+    db.db.conn.commit()
+    assert db.record_play("Song A") is not None
+    assert db.get_top_played_songs(limit=1)[0]["play_count"] == 2
+
+
+def test_top_requested_since_window(db):
+    """The requested leaderboard supports an optional time window."""
+    from datetime import datetime, timedelta, timezone
+
+    db.add_request("1", "Old Song", "url_old", "User 1")
+    db.add_request("2", "New Song", "url_new", "User 2")
+    db.db.conn.execute(
+        "UPDATE song_requests SET requested_at = ? WHERE song_title = 'Old Song'",
+        [(datetime.now(timezone.utc) - timedelta(days=30)).isoformat()],
+    )
+    db.db.conn.commit()
+
+    since = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+    windowed = db.get_top_requested_songs(limit=10, since=since)
+    assert [row["song_title"] for row in windowed] == ["New Song"]
+    assert len(db.get_top_requested_songs(limit=10)) == 2
+
+
+def test_top_requested_excludes_auto_queue(db):
+    """DJ Annie's auto-queued rows are not member requests."""
+    db.add_request(None, "Annie Pick", "url_a", "DJ Annie")
+    db.add_request(None, "Annie Pick", "url_a", "DJ Annie")
+    db.add_request("9", "Member Pick", "url_m", "RealUser")
+
+    excluded = db.get_top_requested_songs(10, exclude_requester="DJ Annie")
+    assert [row["song_title"] for row in excluded] == ["Member Pick"]
+    assert excluded[0]["request_count"] == 1
+
+    # Without the exclusion her auto-queue dominates.
+    assert db.get_top_requested_songs(10)[0]["song_title"] == "Annie Pick"
+
+
+def test_get_top_played_songs_window(db):
+    """The panel is 7-day; older airings must drop out of the windowed query."""
+    from datetime import datetime, timedelta, timezone
+
+    db.record_play("Old Song")
+    db.record_play("Fresh Song")
+    db.db.conn.execute(
+        "UPDATE song_plays SET played_at = ? WHERE song_title = 'Old Song'",
+        [(datetime.now(timezone.utc) - timedelta(days=30)).isoformat()],
+    )
+    db.db.conn.commit()
+
+    since = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+    windowed = db.get_top_played_songs(10, since=since)
+    assert [row["song_title"] for row in windowed] == ["Fresh Song"]
+
+    # No window = all-time, both present.
+    assert len(db.get_top_played_songs(10)) == 2
+
+
+def test_backfill_song_plays_is_one_shot(db):
+    """Historical requests seed the play log once, then the call is a no-op."""
+    db.add_request("1", "Song A", "url_a", "User 1")
+    db.add_request("2", "Song A", "url_a", "User 2")
+    db.add_request("3", "Song B", "url_b", "User 3")
+
+    assert db.backfill_song_plays() == 3
+    top = db.get_top_played_songs(limit=2)
+    assert top[0]["song_title"] == "Song A"
+    assert top[0]["play_count"] == 2
+
+    # Second call must not double the history.
+    assert db.backfill_song_plays() == 0
+    assert db.get_top_played_songs(limit=1)[0]["play_count"] == 2
+
+    # Live plays keep accumulating on top of the seeded history (the seeded
+    # row's timestamp is inside the dedupe window, so age it first).
+    db.db.conn.execute("UPDATE song_plays SET played_at = '2020-01-01T00:00:00+00:00'")
+    db.db.conn.commit()
+    db.record_play("Song B")
+    assert db.get_top_played_songs(limit=2)[1]["play_count"] == 2
+
