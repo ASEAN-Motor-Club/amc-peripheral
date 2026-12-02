@@ -5394,9 +5394,9 @@ Script:
     )
     TOP_PLAYED_CACHE_SECONDS = 300.0
     TOP_PLAYED_TITLE_CHARS = 64
-    TOP_PLAYED_WINDOW_DAYS = 7
-    # None = all-time most requested (the durable community-favourites list).
-    TOP_REQUESTED_WINDOW_DAYS: int | None = None
+    TOP_PLAYED_WINDOW_DAYS: int | None = 14
+    # Same window for the requested panel so both rankings cover one period.
+    TOP_REQUESTED_WINDOW_DAYS: int | None = 14
     # DJ Annie's auto-queue writes song_requests rows under this name; they are
     # not member requests and would otherwise dominate the requested list.
     AUTO_QUEUE_REQUESTER = "DJ Annie"
@@ -5427,15 +5427,27 @@ Script:
 
     @classmethod
     def _leaderboard_description(cls, rows: list[dict], count_key: str, unit: str) -> str:
-        return "\n".join(
-            f"**{i}.** {cls._shorten_title(row['song_title'])} — {row[count_key]} {unit}"
-            for i, row in enumerate(rows, 1)
-        )
+        def line(i: int, row: dict) -> str:
+            n = row[count_key]
+            # unit arrives plural ("plays"/"requests"); singularise for a count of 1.
+            word = unit if n != 1 else unit[:-1]
+            return f"**{i}.** {cls._shorten_title(row['song_title'])} — {n} {word}"
+
+        return "\n".join(line(i, row) for i, row in enumerate(rows, 1))
+
+    @staticmethod
+    def _window_label(days: int | None) -> str:
+        return "all time" if not days else f"last {days} days"
 
     async def _build_top_played_embed(self) -> discord.Embed | None:
-        """Second embed on the now-playing message: Top 10 airplay, last 7 days."""
+        """Second embed on the now-playing message: Top 10 airplay."""
         now = datetime.now(timezone.utc)
-        since = (now - timedelta(days=self.TOP_PLAYED_WINDOW_DAYS)).isoformat()
+        label = self._window_label(self.TOP_PLAYED_WINDOW_DAYS)
+        since = (
+            (now - timedelta(days=self.TOP_PLAYED_WINDOW_DAYS)).isoformat()
+            if self.TOP_PLAYED_WINDOW_DAYS
+            else None
+        )
         stale = (
             self._top_played_at is None
             or (now - self._top_played_at).total_seconds()
@@ -5454,18 +5466,19 @@ Script:
         if not self._top_played_cache:
             return None
         embed = discord.Embed(
-            title=f"🏆 Top 10 Played — last {self.TOP_PLAYED_WINDOW_DAYS} days",
+            title=f"🏆 Top 10 Played — {label}",
             description=self._leaderboard_description(
                 self._top_played_cache, "play_count", "plays"
             ),
             color=discord.Color.dark_gold(),
         )
-        embed.set_footer(text="Airplay on AMC Radio over the past week")
+        embed.set_footer(text=f"Airplay on AMC Radio, {label}")
         return embed
 
     async def _build_top_requested_embed(self) -> discord.Embed | None:
         """Third embed: the community's most-requested tracks."""
         now = datetime.now(timezone.utc)
+        label = self._window_label(self.TOP_REQUESTED_WINDOW_DAYS)
         since = (
             (now - timedelta(days=self.TOP_REQUESTED_WINDOW_DAYS)).isoformat()
             if self.TOP_REQUESTED_WINDOW_DAYS
@@ -5489,13 +5502,13 @@ Script:
         if not self._top_requested_cache:
             return None
         embed = discord.Embed(
-            title="🎤 Top 10 Requested",
+            title=f"🎤 Top 10 Requested — {label}",
             description=self._leaderboard_description(
                 self._top_requested_cache, "request_count", "requests"
             ),
             color=discord.Color.blurple(),
         )
-        embed.set_footer(text="Most requested by members, all time")
+        embed.set_footer(text=f"Member requests, {label}")
         return embed
 
     @tasks.loop(seconds=10)
