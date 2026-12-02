@@ -3252,3 +3252,38 @@ def test_annie_send_message_tool_defined(cog):
     assert any(
         t["function"]["name"] == "send_message" for t in cog._get_annie_tools()
     )
+
+
+@pytest.mark.asyncio
+async def test_record_play_only_on_track_change(cog):
+    """One play per airing, and only for music folders."""
+    await cog._record_play("cache", "Song A")
+    await cog._record_play("cache", "Song A")  # same track, next 10s poll
+    assert cog.db.get_top_played_songs(limit=5)[0]["play_count"] == 1
+
+    await cog._record_play("cache", "Song B")
+    assert len(cog.db.get_top_played_songs(limit=5)) == 2
+
+    # Jingles and talkshows/PSAs are not airplay.
+    await cog._record_play("jingles", "jingle0")
+    await cog._record_play("playlist", "player-rentals")
+    assert len(cog.db.get_top_played_songs(limit=5)) == 2
+
+
+@pytest.mark.asyncio
+async def test_build_top_played_embed(cog):
+    assert await cog._build_top_played_embed() is None
+
+    for title in ("Song A", "Song B", "Song C"):
+        cog.db.record_play(title)
+
+    embed = await cog._build_top_played_embed()
+    assert embed is not None
+    assert embed.title == "🏆 Top 10 Played"
+    assert "Song A" in embed.description and "1 plays" in embed.description
+
+    # Long YouTube titles are shortened so all ten rows fit.
+    long_title = "A Very Long YouTube Title " * 5
+    assert len(RadioCog._shorten_title(long_title)) == RadioCog.TOP_PLAYED_TITLE_CHARS
+    assert RadioCog._shorten_title(long_title).endswith("…")
+

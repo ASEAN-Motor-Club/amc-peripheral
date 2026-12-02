@@ -134,6 +134,19 @@ class RadioDB:
             # pyrefly: ignore [missing-attribute]
             self.db["downloaded_songs"].create_index(["video_id"], unique=True)
 
+        # Song Plays Table (airtime log behind the "Top 10 Played" panel)
+        if "song_plays" not in self.db.table_names():
+            # pyrefly: ignore [missing-attribute]
+            self.db["song_plays"].create({
+                "id": int,
+                "song_title": str,
+                "played_at": str,
+            }, pk="id")
+            # pyrefly: ignore [missing-attribute]
+            self.db["song_plays"].create_index(["played_at"])
+            # pyrefly: ignore [missing-attribute]
+            self.db["song_plays"].create_index(["song_title"])
+
     def add_request(self, discord_id: str | None, song_title: str, song_url: str | None, requester_name: str) -> int | None:
         """Record a song request."""
         row = {
@@ -171,6 +184,69 @@ class RadioDB:
         return list(self.db["song_requests"].rows_where(
             order_by="requested_at desc", limit=limit
         ))
+
+    def record_play(self, song_title: str, dedupe_seconds: int = 30) -> int | None:
+        """Log one airing of ``song_title``.
+
+        Debounced so the 10-second now-playing poll (or a bot restart
+        mid-track) cannot log the same airing twice.
+        """
+        title = (song_title or "").strip()
+        if not title:
+            return None
+        now = datetime.now(timezone.utc)
+        cutoff = (now - timedelta(seconds=dedupe_seconds)).isoformat()
+        try:
+            recent = list(self.db.query(
+                "SELECT 1 FROM song_plays WHERE song_title = ? AND played_at >= ? LIMIT 1",
+                [title, cutoff],
+            ))
+            if recent:
+                return None
+            # pyrefly: ignore [missing-attribute]
+            return self.db["song_plays"].insert({
+                "song_title": title,
+                "played_at": now.isoformat(),
+            }).last_pk
+        except Exception:
+            return None
+
+    def get_top_played_songs(self, limit: int = 10, since: str | None = None) -> list[dict]:
+        """Most-aired songs, most plays first."""
+        where = "WHERE played_at >= ?" if since else ""
+        params: list = [since, limit] if since else [limit]
+        query = f"""
+            SELECT song_title, COUNT(*) as play_count
+            FROM song_plays
+            {where}
+            GROUP BY song_title
+            ORDER BY play_count DESC, song_title ASC
+            LIMIT ?
+        """
+        return list(self.db.query(query, params))
+
+    def backfill_song_plays(self) -> int:
+        """Seed the play log from queued-track history, once.
+
+        Every row in ``song_requests`` is a track that was queued and aired
+        (member request or DJ Annie auto-queue), so it is a valid play for
+        history that predates the airtime log. No-op once the log has rows.
+        """
+        try:
+            if list(self.db.query("SELECT 1 FROM song_plays LIMIT 1")):
+                return 0
+            with self.db.conn:
+                cur = self.db.conn.execute(
+                    """
+                    INSERT INTO song_plays (song_title, played_at)
+                    SELECT TRIM(song_title), requested_at
+                    FROM song_requests
+                    WHERE song_title IS NOT NULL AND TRIM(song_title) != ''
+                    """
+                )
+            return cur.rowcount or 0
+        except Exception:
+            return 0
 
     def add_like(self, discord_id: str, song_title: str, song_url: str | None = None) -> int | None:
         """Add or restore a like for a song."""

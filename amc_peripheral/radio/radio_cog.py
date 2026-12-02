@@ -817,6 +817,10 @@ class RadioCog(commands.Cog):
             "LemurStreet",
         ]
         self.db = RadioDB(RADIO_DB_PATH)
+        # Airtime log state for the Top 10 Played panel (see update_current_song_embed)
+        self._last_played_title: str | None = None
+        self._top_played_cache: list[dict] = []
+        self._top_played_at: datetime | None = None
         # Shared announcements store (same SQLite the amc-bot utils_cog uses)
         try:
             self._announcements_db = AnnouncementsDB()
@@ -853,6 +857,16 @@ class RadioCog(commands.Cog):
         self.update_news.start()
         self.update_current_song_embed.start()
         self.auto_queue_trending.start()
+
+        # One-time seed of the airtime log from queued-track history so the
+        # Top 10 Played panel is not empty on first deploy. Must run on this
+        # thread: the sqlite connection is thread-bound (sqlite-utils default).
+        try:
+            seeded = self.db.backfill_song_plays()
+            if seeded:
+                log.info(f"Song play log seeded with {seeded} historical plays")
+        except Exception as e:
+            log.warning(f"Song play log backfill failed: {e}")
 
         # Start the download worker
         self._download_worker_task = asyncio.create_task(self._download_worker())
@@ -5371,6 +5385,70 @@ Script:
     async def update_news_error(self, error):
         log.error(f"update_news task error: {error}", exc_info=error)
 
+    # Folders whose tracks count as an "airplay" for the Top 10 Played panel.
+    # Jingles, talkshows/PSAs and the event/race jingle beds are excluded.
+    PLAY_TRACK_FOLDERS = frozenset(
+        {"prev_requests", "cache", "event_songs", "race_songs"}
+    )
+    TOP_PLAYED_CACHE_SECONDS = 300.0
+    TOP_PLAYED_TITLE_CHARS = 64
+
+    async def _record_play(self, folder: str, song_title: str) -> None:
+        """Log one airing, deduped on the 10s metadata poll.
+
+        The poll runs every 10 seconds for the whole track, so the play is
+        written only when the title actually changes. Called on the event loop:
+        the sqlite connection is thread-bound and this is a single indexed
+        insert (~1ms), so a to_thread hop would break and buy nothing.
+        """
+        if folder not in self.PLAY_TRACK_FOLDERS:
+            return
+        previous, self._last_played_title = self._last_played_title, song_title
+        if previous == song_title:
+            return
+        try:
+            self.db.record_play(song_title)
+        except Exception as e:
+            log.warning(f"Failed to record play for {song_title!r}: {e}")
+
+    @classmethod
+    def _shorten_title(cls, title: str) -> str:
+        if len(title) <= cls.TOP_PLAYED_TITLE_CHARS:
+            return title
+        return title[: cls.TOP_PLAYED_TITLE_CHARS - 1].rstrip() + "…"
+
+    async def _build_top_played_embed(self) -> discord.Embed | None:
+        """Second embed on the now-playing message: all-time Top 10 airplay."""
+        now = datetime.now(timezone.utc)
+        stale = (
+            self._top_played_at is None
+            or (now - self._top_played_at).total_seconds()
+            >= self.TOP_PLAYED_CACHE_SECONDS
+        )
+        if stale:
+            try:
+                rows = self.db.get_top_played_songs(10)
+                if rows:
+                    self._top_played_cache = rows
+                    self._top_played_at = now
+                # An empty log is not cached: retry on the next 10s tick so the
+                # panel appears as soon as the first play is logged.
+            except Exception as e:
+                log.warning(f"Top played query failed: {e}")
+        if not self._top_played_cache:
+            return None
+        lines = [
+            f"**{i}.** {self._shorten_title(row['song_title'])} — {row['play_count']} plays"
+            for i, row in enumerate(self._top_played_cache, 1)
+        ]
+        embed = discord.Embed(
+            title="🏆 Top 10 Played",
+            description="\n".join(lines),
+            color=discord.Color.dark_gold(),
+        )
+        embed.set_footer(text="All-time airplay on AMC Radio")
+        return embed
+
     @tasks.loop(seconds=10)
     async def update_current_song_embed(self):
         # Send systemd watchdog heartbeat (proves the event loop is alive)
@@ -5397,6 +5475,8 @@ Script:
         folder = song_info["folder"]
         requester = song_info["requester"]
         song_title = song_info["song_title"]
+
+        await self._record_play(folder, song_title)
 
         embed = discord.Embed(
             title="📻 AMC Radio",
@@ -5456,10 +5536,15 @@ Script:
 
         view = self._now_playing_view
 
+        embeds = [embed]
+        top_played_embed = await self._build_top_played_embed()
+        if top_played_embed is not None:
+            embeds.append(top_played_embed)
+
         if self.embed_message_id:
             try:
                 message = await radio_channel.fetch_message(self.embed_message_id)
-                await message.edit(embed=embed, view=view)
+                await message.edit(embeds=embeds, view=view)
             except discord.NotFound:
                 self.embed_message_id = None
             except Exception as e:
@@ -5467,7 +5552,7 @@ Script:
 
         if not self.embed_message_id:
             try:
-                new_message = await radio_channel.send(embed=embed, view=view)
+                new_message = await radio_channel.send(embeds=embeds, view=view)
                 self.embed_message_id = new_message.id
             except Exception as e:
                 log.error(f"Error sending new message: {e}")
