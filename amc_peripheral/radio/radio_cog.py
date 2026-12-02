@@ -513,6 +513,49 @@ class NowPlayingView(discord.ui.View):
             f"❤️ Liked **{song_title}**! ({like_count} total)", ephemeral=True
         )
 
+    @discord.ui.button(
+        label="Skip",
+        style=discord.ButtonStyle.secondary,
+        custom_id="radio_skip",
+        emoji="⏭️",
+    )
+    async def skip_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ):
+        """Staff-only skip on the panel, so nobody has to remember a slash command."""
+        await interaction.response.defer(ephemeral=True)
+        cog = self.cog
+        if not cog.can_skip(interaction.user):
+            await interaction.followup.send(
+                "Only DJs and admins can skip the current track.", ephemeral=True
+            )
+            return
+
+        now = time.monotonic()
+        if now - cog._last_skip_at < cog.SKIP_COOLDOWN_SECONDS:
+            await interaction.followup.send(
+                "Chill — a skip is already going through.", ephemeral=True
+            )
+            return
+        cog._last_skip_at = now
+
+        song_title = None
+        metadata = await get_current_song_metadata(cog.bot.http_session)
+        if metadata:
+            info = parse_song_info(metadata)
+            song_title = info["song_title"] if info else None
+
+        skipped = await cog.lq.skip_current_track(cog.bot.http_session, "song_requests")
+        if not skipped:
+            await interaction.followup.send(
+                "Couldn't skip — the radio queue didn't accept it.", ephemeral=True
+            )
+            return
+        await interaction.followup.send(
+            f"⏭️ Skipped **{song_title}**." if song_title else "⏭️ Skipped the current track.",
+            ephemeral=True,
+        )
+
 
 class TrackConfirmView(discord.ui.View):
     """Confirm / Cancel view for adding a generated TTS track to the playlist."""
@@ -819,6 +862,7 @@ class RadioCog(commands.Cog):
         self.db = RadioDB(RADIO_DB_PATH)
         # Airtime log state for the Top 10 Played panel (see update_current_song_embed)
         self._last_played_title: str | None = None
+        self._last_skip_at: float = 0.0
         self._top_played_cache: list[dict] = []
         self._top_played_at: datetime | None = None
         self._top_requested_cache: list[dict] = []
@@ -4873,6 +4917,11 @@ Script:
     @app_commands.command(name="skip_radio_track", description="Skip a radio track")
     @app_commands.guilds(discord.Object(id=GUILD_ID))
     async def skip_radio_track(self, interaction: discord.Interaction):
+        if not self.can_skip(interaction.user):
+            await interaction.response.send_message(
+                "Only DJs and admins can skip the current track.", ephemeral=True
+            )
+            return
         await interaction.response.send_message("Skipping", ephemeral=True)
         self.bot.loop.create_task(
             self.lq.skip_current_track(self.bot.http_session, "song_requests")
@@ -5386,6 +5435,20 @@ Script:
     @update_news.error
     async def update_news_error(self, error):
         log.error(f"update_news task error: {error}", exc_info=error)
+
+    # Panel Skip button: staff only, plus a cooldown so two admins pressing
+    # within the same second cannot skip two tracks.
+    SKIP_COOLDOWN_SECONDS = 3.0
+
+    @staticmethod
+    def can_skip(user: discord.abc.User) -> bool:
+        """DJ or admin may skip from the now-playing panel."""
+        perms = getattr(user, "guild_permissions", None)
+        if perms is not None and getattr(perms, "administrator", False):
+            return True
+        return any(
+            r.id in (ADMIN_ROLE_ID, DJ_ROLE_ID) for r in getattr(user, "roles", [])
+        )
 
     # Folders whose tracks count as an "airplay" for the Top 10 Played panel.
     # Jingles, talkshows/PSAs and the event/race jingle beds are excluded.
