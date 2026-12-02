@@ -3279,7 +3279,7 @@ async def test_build_top_played_embed(cog):
 
     embed = await cog._build_top_played_embed()
     assert embed is not None
-    assert embed.title == "🏆 Top 10 Played"
+    assert embed.title == "🏆 Top 10 Played — last 7 days"
     assert "Song A" in embed.description and "1 plays" in embed.description
 
     # Long YouTube titles are shortened so all ten rows fit.

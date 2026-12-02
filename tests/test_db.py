@@ -185,6 +185,26 @@ def test_record_play_dedupes_recent_same_title(db):
     assert db.get_top_played_songs(limit=1)[0]["play_count"] == 2
 
 
+def test_get_top_played_songs_window(db):
+    """The panel is 7-day; older airings must drop out of the windowed query."""
+    from datetime import datetime, timedelta, timezone
+
+    db.record_play("Old Song")
+    db.record_play("Fresh Song")
+    db.db.conn.execute(
+        "UPDATE song_plays SET played_at = ? WHERE song_title = 'Old Song'",
+        [(datetime.now(timezone.utc) - timedelta(days=30)).isoformat()],
+    )
+    db.db.conn.commit()
+
+    since = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+    windowed = db.get_top_played_songs(10, since=since)
+    assert [row["song_title"] for row in windowed] == ["Fresh Song"]
+
+    # No window = all-time, both present.
+    assert len(db.get_top_played_songs(10)) == 2
+
+
 def test_backfill_song_plays_is_one_shot(db):
     """Historical requests seed the play log once, then the call is a no-op."""
     db.add_request("1", "Song A", "url_a", "User 1")

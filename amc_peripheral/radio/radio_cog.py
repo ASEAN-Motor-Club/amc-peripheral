@@ -5392,6 +5392,7 @@ Script:
     )
     TOP_PLAYED_CACHE_SECONDS = 300.0
     TOP_PLAYED_TITLE_CHARS = 64
+    TOP_PLAYED_WINDOW_DAYS = 7
 
     async def _record_play(self, folder: str, song_title: str) -> None:
         """Log one airing, deduped on the 10s metadata poll.
@@ -5418,8 +5419,9 @@ Script:
         return title[: cls.TOP_PLAYED_TITLE_CHARS - 1].rstrip() + "…"
 
     async def _build_top_played_embed(self) -> discord.Embed | None:
-        """Second embed on the now-playing message: all-time Top 10 airplay."""
+        """Second embed on the now-playing message: Top 10 airplay, last 7 days."""
         now = datetime.now(timezone.utc)
+        since = (now - timedelta(days=self.TOP_PLAYED_WINDOW_DAYS)).isoformat()
         stale = (
             self._top_played_at is None
             or (now - self._top_played_at).total_seconds()
@@ -5427,7 +5429,7 @@ Script:
         )
         if stale:
             try:
-                rows = self.db.get_top_played_songs(10)
+                rows = self.db.get_top_played_songs(10, since=since)
                 if rows:
                     self._top_played_cache = rows
                     self._top_played_at = now
@@ -5442,11 +5444,11 @@ Script:
             for i, row in enumerate(self._top_played_cache, 1)
         ]
         embed = discord.Embed(
-            title="🏆 Top 10 Played",
+            title=f"🏆 Top 10 Played — last {self.TOP_PLAYED_WINDOW_DAYS} days",
             description="\n".join(lines),
             color=discord.Color.dark_gold(),
         )
-        embed.set_footer(text="All-time airplay on AMC Radio")
+        embed.set_footer(text="Airplay on AMC Radio over the past week")
         return embed
 
     @tasks.loop(seconds=10)
