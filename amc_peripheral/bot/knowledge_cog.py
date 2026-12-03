@@ -286,6 +286,7 @@ class KnowledgeCog(commands.Cog):
         generic=False,
         interaction=None,
         player_id=None,
+        reply_context="",
     ):
         now = datetime.now(self.local_tz)
 
@@ -371,6 +372,13 @@ class KnowledgeCog(commands.Cog):
                 {
                     "role": "user",
                     "content": f"## Previous messages:\n{prev_messages_str}",
+                }
+            )
+        if reply_context:
+            messages.append(
+                {
+                    "role": "user",
+                    "content": f"## The message being replied to:\n{reply_context}",
                 }
             )
         messages.append(
@@ -2192,6 +2200,37 @@ class KnowledgeCog(commands.Cog):
         except Exception as e:
             log.warning(f"Wiki ingest failed for {player_name}: {e}")
 
+    async def _reply_context_block(self, message: discord.Message) -> str:
+        """Render the message a user replied to, so the agent answers the right thing.
+
+        ``Message.reference.resolved`` is only filled when Discord inlined the referenced
+        message in the gateway payload; for anything older (the normal case) it is None and
+        the question arrives with no idea what it refers to, so fetch it explicitly.
+        """
+        reference = getattr(message, "reference", None)
+        if reference is None or not isinstance(getattr(reference, "message_id", None), int):
+            return ""
+        target = getattr(reference, "resolved", None)
+        if target is None:
+            try:
+                target = await message.channel.fetch_message(reference.message_id)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException) as e:
+                log.debug(f"Could not resolve replied-to message {reference.message_id}: {e}")
+                return ""
+        author = getattr(target, "author", None)
+        if author is None:  # DeletedReferencedMessage
+            return ""
+        content = (getattr(target, "clean_content", "") or target.content or "").strip()
+        if not content:
+            attachments = getattr(target, "attachments", None) or []
+            if not attachments:
+                return ""
+            names = ", ".join(getattr(a, "filename", "attachment") for a in attachments)
+            content = f"(attachment: {names})"
+        is_self = self.bot.user is not None and author.id == self.bot.user.id
+        who = f"{author.display_name} (you)" if is_self else author.display_name
+        return f"### Replying to {who}:\n{content}\n"
+
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
         if message.author == self.bot.user:
@@ -2234,6 +2273,7 @@ class KnowledgeCog(commands.Cog):
                     prev,
                     generic=is_mentioned,  # Use generic mode outside #ask-bot
                     player_id=str(message.author.id),
+                    reply_context=await self._reply_context_block(message),
                 )
             for line in split_markdown(ans):
                 await message.reply(line, mention_author=False)

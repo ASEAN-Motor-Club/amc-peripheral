@@ -1,6 +1,7 @@
 import pytest
 import discord
 from discord.ext import commands
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from amc_peripheral.utils.text_utils import split_markdown, is_code_block_open
 from amc_peripheral.bot.knowledge_cog import KnowledgeCog
@@ -772,3 +773,151 @@ async def test_ingame_reply_is_not_truncated():
 
     assert announced == [notice]
 
+
+
+# --- Reply-context tests ---
+
+
+def _reply_message(reference, channel=None):
+    msg = MagicMock()
+    msg.reference = reference
+    msg.channel = channel or MagicMock()
+    return msg
+
+
+def _quoted(author_name="QuotedPlayer", author_id=42, content="the quoted text"):
+    return SimpleNamespace(
+        author=SimpleNamespace(id=author_id, display_name=author_name),
+        content=content,
+        clean_content=content,
+        attachments=[],
+    )
+
+
+@pytest.mark.asyncio
+async def test_reply_context_absent_without_reference():
+    cog = KnowledgeCog(MagicMock())
+    msg = MagicMock()
+    msg.reference = None
+    assert await cog._reply_context_block(msg) == ""
+
+    msg.reference = SimpleNamespace(message_id=None, resolved=None)
+    assert await cog._reply_context_block(msg) == ""
+
+
+@pytest.mark.asyncio
+async def test_reply_context_renders_resolved_message():
+    cog = KnowledgeCog(MagicMock())
+    cog.bot.user = SimpleNamespace(id=999)
+    reference = SimpleNamespace(message_id=123, resolved=_quoted("Yuuka"))
+
+    block = await cog._reply_context_block(_reply_message(reference))
+
+    assert block == "### Replying to Yuuka:\nthe quoted text\n"
+
+
+@pytest.mark.asyncio
+async def test_reply_context_fetches_when_resolved_missing():
+    """Discord only inlines `resolved` sometimes; the fetch fallback is the normal path."""
+    cog = KnowledgeCog(MagicMock())
+    cog.bot.user = SimpleNamespace(id=999)
+    channel = MagicMock()
+    channel.fetch_message = AsyncMock(return_value=_quoted("free", content="older message"))
+    reference = SimpleNamespace(message_id=555, resolved=None)
+
+    block = await cog._reply_context_block(_reply_message(reference, channel))
+
+    channel.fetch_message.assert_awaited_once_with(555)
+    assert block == "### Replying to free:\nolder message\n"
+
+
+@pytest.mark.asyncio
+async def test_reply_context_survives_deleted_target():
+    cog = KnowledgeCog(MagicMock())
+    cog.bot.user = SimpleNamespace(id=999)
+    channel = MagicMock()
+    channel.fetch_message = AsyncMock(side_effect=discord.NotFound(MagicMock(status=404), "Unknown Message"))
+    reference = SimpleNamespace(message_id=556, resolved=None)
+
+    assert await cog._reply_context_block(_reply_message(reference, channel)) == ""
+
+
+@pytest.mark.asyncio
+async def test_reply_context_marks_own_message_and_attachments():
+    cog = KnowledgeCog(MagicMock())
+    cog.bot.user = SimpleNamespace(id=999)
+
+    own = _quoted("Annie", author_id=999, content="my earlier answer")
+    block = await cog._reply_context_block(
+        _reply_message(SimpleNamespace(message_id=1, resolved=own))
+    )
+    assert block == "### Replying to Annie (you):\nmy earlier answer\n"
+
+    attachment_only = SimpleNamespace(
+        author=SimpleNamespace(id=42, display_name="free"),
+        content="",
+        clean_content="",
+        attachments=[SimpleNamespace(filename="screenshot.png")],
+    )
+    block = await cog._reply_context_block(
+        _reply_message(SimpleNamespace(message_id=2, resolved=attachment_only))
+    )
+    assert block == "### Replying to free:\n(attachment: screenshot.png)\n"
+
+
+@pytest.mark.asyncio
+async def test_ai_helper_includes_reply_context_message():
+    cog = KnowledgeCog(MagicMock())
+    cog._memory_store = None
+    cog._get_memory_self_block = MagicMock(return_value="")
+    cog._get_shared_tool_definitions = MagicMock(return_value=[])
+
+    captured = {}
+
+    async def fake_loop(messages, tools, model, interaction=None, player_id=None):
+        captured["messages"] = messages
+        return "ok"
+
+    cog._call_llm_with_tools = fake_loop
+    with patch.object(cog, "_wiki_index", None):
+        await cog.ai_helper_discord(
+            "free", "what does this mean?", "### prev\nhi\n", reply_context="### Replying to Yuuka:\nquoted\n"
+        )
+
+    contents = [m["content"] for m in captured["messages"]]
+    assert "## The message being replied to:\n### Replying to Yuuka:\nquoted\n" in contents
+    # the reply pointer sits before the question itself
+    assert contents.index("## The message being replied to:\n### Replying to Yuuka:\nquoted\n") < contents.index(
+        "### Message from free\nwhat does this mean?"
+    )
+
+
+@pytest.mark.asyncio
+async def test_on_message_forwards_reply_context(knowledge_cog_with_ai):
+    cog, bot = knowledge_cog_with_ai
+
+    msg = MagicMock(spec=discord.Message)
+    msg.author = SimpleNamespace(display_name="TestUser", id=7)
+    msg.content = "<@999> what did you mean?"
+    msg.id = 12345
+    msg.mentions = [bot.user]
+    msg.channel = MagicMock()
+    msg.channel.id = 111111
+    msg.reply = AsyncMock()
+    msg.reference = SimpleNamespace(
+        message_id=321, resolved=_quoted("Annie", author_id=999, content="cargo pays by distance")
+    )
+
+    async def mock_history(limit=20):
+        return
+        yield
+
+    msg.channel.history = mock_history
+    msg.channel.typing = MagicMock(return_value=AsyncMock())
+
+    await cog.on_message(msg)
+
+    cog.ai_helper_discord.assert_called_once()
+    assert cog.ai_helper_discord.call_args.kwargs["reply_context"] == (
+        "### Replying to Annie (you):\ncargo pays by distance\n"
+    )
