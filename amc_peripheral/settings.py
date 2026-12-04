@@ -84,6 +84,13 @@ ECO_GAME_CHAT_CHINESE_CHANNEL_ID = int(
 TIMEZONES_CHANNEL_ID = int(
     os.environ.get("TIMEZONES_CHANNEL_ID", "1355738561865056346")
 )
+# #workshop is a forum channel; image posts there are mirrored into #share.
+WORKSHOP_FORUM_CHANNEL_ID = int(
+    os.environ.get("WORKSHOP_FORUM_CHANNEL_ID", "1353368480988008448")
+)
+WORKSHOP_SHARE_CHANNEL_ID = int(
+    os.environ.get("WORKSHOP_SHARE_CHANNEL_ID", "1347237492943880336")
+)
 
 # Radio Channels
 RADIO_CHANNEL_ID = int(os.environ.get("RADIO_CHANNEL_ID", "1422525934103171125"))
