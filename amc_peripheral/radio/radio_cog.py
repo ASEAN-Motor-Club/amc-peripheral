@@ -5396,6 +5396,9 @@ Script:
     # Discord wraps them into a wall, so they are clipped in the middle of the
     # tail, not the useful part.
     TRACK_TITLE_MAX_CHARS = 48
+    # Cache the requested leaderboard for 5 minutes: it is a DB aggregate, not a
+    # per-tick read like the history panel, and requests arrive at human pace.
+    TOP_REQUESTED_CACHE_SECONDS = 300.0
     # Same window for the requested panel so both rankings cover one period.
     TOP_REQUESTED_WINDOW_DAYS: int | None = 14
     # DJ Annie's auto-queue writes song_requests rows under this name; they are
@@ -5502,7 +5505,7 @@ Script:
         stale = (
             self._top_requested_at is None
             or (now - self._top_requested_at).total_seconds()
-            >= self.TOP_PLAYED_CACHE_SECONDS
+            >= self.TOP_REQUESTED_CACHE_SECONDS
         )
         if stale:
             try:
