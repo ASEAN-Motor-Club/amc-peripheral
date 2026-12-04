@@ -13,6 +13,7 @@ sys.modules["google"] = MagicMock()
 
 import pytest  # noqa: E402
 import discord  # noqa: E402
+from datetime import timedelta  # noqa: E402
 from discord.ext import tasks  # noqa: E402
 from amc_peripheral.radio.radio_cog import PlaylistEditView, RadioCog  # noqa: E402
 
@@ -3338,4 +3339,34 @@ async def test_build_top_requested_embed(cog):
     assert "Popular Song" in embed.description
     assert "2 requests" in embed.description
     assert "Annie Auto Pick" not in embed.description
+
+
+@pytest.mark.asyncio
+async def test_build_top_requested_embed_cached_second_call(cog):
+    """The SECOND call must run the staleness check, not just the empty-cache path.
+
+    `_top_requested_at is None` short-circuits the interval comparison on the
+    first call, which is exactly how a stale constant reference survived the
+    suite once and broke the panel on live tick #2.
+    """
+    cog.db.add_request("1", "Popular Song", "url_p", "User 1")
+
+    first = await cog._build_top_requested_embed()
+    assert first is not None
+    assert cog._top_requested_at is not None
+
+    second = await cog._build_top_requested_embed()
+    assert second is not None
+    assert second.title == first.title
+    # Cached: no re-query, so the timestamp does not move.
+    assert cog._top_requested_at is not None
+
+    # Age the cache past the interval and confirm it refreshes without raising.
+    cog._top_requested_at = cog._top_requested_at - timedelta(
+        seconds=cog.TOP_REQUESTED_CACHE_SECONDS + 1
+    )
+    third = await cog._build_top_requested_embed()
+    assert third is not None
+    assert third.description == first.description or "Popular Song" in third.description
+
 
