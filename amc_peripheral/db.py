@@ -232,6 +232,39 @@ class RadioDB:
         except Exception:
             return None
 
+    def get_recent_plays(
+        self, limit: int = 10, exclude_title: str | None = None
+    ) -> list[dict]:
+        """Most recent airings, newest first.
+
+        ``exclude_title`` drops the track on air right now (it is already in the
+        log), and back-to-back repeats of one title collapse so a rotation that
+        plays a song twice does not eat two rows.
+        """
+        try:
+            rows = list(self.db.query(
+                "SELECT song_title, played_at FROM song_plays "
+                "ORDER BY played_at DESC LIMIT ?",
+                [max(limit * 4, 40)],
+            ))
+        except Exception:
+            return []
+        recent: list[dict] = []
+        for row in rows:
+            title = row["song_title"]
+            if not title or title.lower().startswith("http"):
+                # Unparsed cache filenames show up as "https:__youtu.be_…";
+                # never render that as a song title.
+                continue
+            if exclude_title and title == exclude_title:
+                continue
+            if recent and recent[-1]["song_title"] == title:
+                continue
+            recent.append({"song_title": title, "played_at": row["played_at"]})
+            if len(recent) >= limit:
+                break
+        return recent
+
     def get_top_played_songs(self, limit: int = 10, since: str | None = None) -> list[dict]:
         """Most-aired songs, most plays first."""
         where = "WHERE played_at >= ?" if since else ""

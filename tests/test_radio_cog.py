@@ -3271,21 +3271,39 @@ async def test_record_play_only_on_track_change(cog):
 
 
 @pytest.mark.asyncio
-async def test_build_top_played_embed(cog):
-    assert await cog._build_top_played_embed() is None
+async def test_build_recently_played_embed(cog):
+    assert await cog._build_recently_played_embed() is None
 
     for title in ("Song A", "Song B", "Song C"):
         cog.db.record_play(title)
 
-    embed = await cog._build_top_played_embed()
+    # The track on air is already in the log; it must not be listed as "before".
+    embed = await cog._build_recently_played_embed("Song C")
     assert embed is not None
-    assert embed.title == "🏆 Top 10 Played — last 14 days"
-    assert "Song A" in embed.description and "1 play" in embed.description
+    assert embed.title == "🕘 Recently Played"
+    desc = embed.description
+    assert "Song A" in desc and "Song B" in desc
+    assert "Song C" not in desc
+    # Newest first: B was logged after A.
+    assert desc.index("Song B") < desc.index("Song A")
 
     # Long YouTube titles are shortened so all ten rows fit.
     long_title = "A Very Long YouTube Title " * 5
     assert len(RadioCog._shorten_title(long_title)) == RadioCog.TOP_PLAYED_TITLE_CHARS
     assert RadioCog._shorten_title(long_title).endswith("…")
+
+
+def test_relative_age_labels():
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    age = RadioCog._relative_age
+    assert age((now - timedelta(seconds=20)).isoformat(), now) == "just now"
+    assert age((now - timedelta(minutes=5)).isoformat(), now) == "5m ago"
+    assert age((now - timedelta(hours=3)).isoformat(), now) == "3h ago"
+    assert age((now - timedelta(days=2)).isoformat(), now) == "2d ago"
+    assert age(None, now) == ""
+    assert age("not-a-timestamp", now) == ""
 
 
 @pytest.mark.asyncio

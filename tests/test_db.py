@@ -259,3 +259,54 @@ def test_backfill_song_plays_is_one_shot(db):
     db.record_play("Song B")
     assert db.get_top_played_songs(limit=2)[1]["play_count"] == 2
 
+
+def test_get_recent_plays_newest_first_and_excludes_current(db):
+    for title in ("First", "Second", "Third"):
+        db.record_play(title)
+
+    recent = db.get_recent_plays(10, exclude_title="Third")
+    assert [r["song_title"] for r in recent] == ["Second", "First"]
+    # Every row carries its airtime so the panel can say how long ago it was.
+    assert all(r["played_at"] for r in recent)
+
+    # Without an exclusion the on-air track leads the list.
+    assert db.get_recent_plays(10)[0]["song_title"] == "Third"
+
+
+def test_get_recent_plays_collapses_adjacent_repeats(db):
+    from datetime import datetime, timezone, timedelta
+
+    base = datetime.now(timezone.utc)
+    for i, title in enumerate(["Loop", "Loop", "Other", "Loop"]):
+        db.db["song_plays"].insert({
+            "song_title": title,
+            "played_at": (base + timedelta(seconds=i)).isoformat(),
+        })
+
+    titles = [r["song_title"] for r in db.get_recent_plays(10)]
+    assert titles == ["Loop", "Other", "Loop"]
+
+
+def test_get_recent_plays_skips_unparsed_filenames(db):
+    """Cache tracks whose metadata never parsed must not render as titles."""
+    for i, title in enumerate(["Real Song", "https:__youtu.be_abc123"]):
+        db.db["song_plays"].insert({
+            "song_title": title,
+            "played_at": f"2026-01-02T00:0{i}:00+00:00",
+        })
+
+    titles = [r["song_title"] for r in db.get_recent_plays(10)]
+    assert titles == ["Real Song"]
+
+
+def test_get_recent_plays_respects_limit(db):
+    for i in range(12):
+        db.db["song_plays"].insert({
+            "song_title": f"Track {i}",
+            "played_at": f"2026-01-01T00:{i:02d}:00+00:00",
+        })
+
+    recent = db.get_recent_plays(5)
+    assert len(recent) == 5
+    assert recent[0]["song_title"] == "Track 11"
+    assert recent[-1]["song_title"] == "Track 7"
