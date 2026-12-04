@@ -817,10 +817,9 @@ class RadioCog(commands.Cog):
             "LemurStreet",
         ]
         self.db = RadioDB(RADIO_DB_PATH)
-        # Airtime log state for the Top 10 Played panel (see update_current_song_embed)
+        # Airtime log state for the Recently Played panel (see update_current_song_embed)
         self._last_played_title: str | None = None
-        self._top_played_cache: list[dict] = []
-        self._top_played_at: datetime | None = None
+        self._recent_played_cache: list[dict] = []
         self._top_requested_cache: list[dict] = []
         self._top_requested_at: datetime | None = None
         # Shared announcements store (same SQLite the amc-bot utils_cog uses)
@@ -5392,9 +5391,11 @@ Script:
     PLAY_TRACK_FOLDERS = frozenset(
         {"prev_requests", "cache", "event_songs", "race_songs"}
     )
-    TOP_PLAYED_CACHE_SECONDS = 300.0
-    TOP_PLAYED_TITLE_CHARS = 64
-    TOP_PLAYED_WINDOW_DAYS: int | None = 14
+    # One cap for every place a track name is rendered: now playing, up next,
+    # Recently Played and Top Requested. YouTube titles run 100+ chars and
+    # Discord wraps them into a wall, so they are clipped in the middle of the
+    # tail, not the useful part.
+    TRACK_TITLE_MAX_CHARS = 48
     # Same window for the requested panel so both rankings cover one period.
     TOP_REQUESTED_WINDOW_DAYS: int | None = 14
     # DJ Annie's auto-queue writes song_requests rows under this name; they are
@@ -5421,9 +5422,10 @@ Script:
 
     @classmethod
     def _shorten_title(cls, title: str) -> str:
-        if len(title) <= cls.TOP_PLAYED_TITLE_CHARS:
+        """Clip a track name to TRACK_TITLE_MAX_CHARS, ellipsis included."""
+        if len(title) <= cls.TRACK_TITLE_MAX_CHARS:
             return title
-        return title[: cls.TOP_PLAYED_TITLE_CHARS - 1].rstrip() + "…"
+        return title[: cls.TRACK_TITLE_MAX_CHARS - 1].rstrip() + "…"
 
     @classmethod
     def _leaderboard_description(cls, rows: list[dict], count_key: str, unit: str) -> str:
@@ -5439,40 +5441,53 @@ Script:
     def _window_label(days: int | None) -> str:
         return "all time" if not days else f"last {days} days"
 
-    async def _build_top_played_embed(self) -> discord.Embed | None:
-        """Second embed on the now-playing message: Top 10 airplay."""
+    @staticmethod
+    def _relative_age(played_at: str | None, now: datetime) -> str:
+        """'just now' / '5m ago' / '3h ago' for a play-log timestamp."""
+        try:
+            then = datetime.fromisoformat(played_at)
+        except (TypeError, ValueError):
+            return ""
+        if then.tzinfo is None:
+            then = then.replace(tzinfo=timezone.utc)
+        secs = max((now - then).total_seconds(), 0)
+        if secs < 90:
+            return "just now"
+        if secs < 3600:
+            return f"{int(secs // 60)}m ago"
+        if secs < 86400:
+            return f"{int(secs // 3600)}h ago"
+        return f"{int(secs // 86400)}d ago"
+
+    async def _build_recently_played_embed(
+        self, current_title: str | None = None
+    ) -> discord.Embed | None:
+        """Second embed on the now-playing message: what aired before this track.
+
+        Read straight from the airtime log on every tick — it is a single
+        indexed read of ten rows, and a queue on a radio station should look
+        current rather than up to five minutes stale.
+        """
         now = datetime.now(timezone.utc)
-        label = self._window_label(self.TOP_PLAYED_WINDOW_DAYS)
-        since = (
-            (now - timedelta(days=self.TOP_PLAYED_WINDOW_DAYS)).isoformat()
-            if self.TOP_PLAYED_WINDOW_DAYS
-            else None
-        )
-        stale = (
-            self._top_played_at is None
-            or (now - self._top_played_at).total_seconds()
-            >= self.TOP_PLAYED_CACHE_SECONDS
-        )
-        if stale:
-            try:
-                rows = self.db.get_top_played_songs(10, since=since)
-                if rows:
-                    self._top_played_cache = rows
-                    self._top_played_at = now
-                # An empty log is not cached: retry on the next 10s tick so the
-                # panel appears as soon as the first play is logged.
-            except Exception as e:
-                log.warning(f"Top played query failed: {e}")
-        if not self._top_played_cache:
+        rows = self.db.get_recent_plays(10, exclude_title=current_title)
+        if rows:
+            self._recent_played_cache = rows
+        rows = rows or self._recent_played_cache
+        if not rows:
             return None
+        lines = []
+        for i, row in enumerate(rows, 1):
+            age = self._relative_age(row.get("played_at"), now)
+            suffix = f" · {age}" if age else ""
+            lines.append(
+                f"**{i}.** {self._shorten_title(row['song_title'])}{suffix}"
+            )
         embed = discord.Embed(
-            title=f"🏆 Top 10 Played — {label}",
-            description=self._leaderboard_description(
-                self._top_played_cache, "play_count", "plays"
-            ),
+            title="🕘 Recently Played",
+            description="\n".join(lines),
             color=discord.Color.dark_gold(),
         )
-        embed.set_footer(text=f"Airplay on AMC Radio, {label}")
+        embed.set_footer(text="Tracks aired before the current one")
         return embed
 
     async def _build_top_requested_embed(self) -> discord.Embed | None:
@@ -5544,7 +5559,11 @@ Script:
             title="📻 AMC Radio",
             color=discord.Color.yellow(),
         )
-        embed.add_field(name="Currently Playing", value=f"*{song_title}*", inline=False)
+        embed.add_field(
+            name="Currently Playing",
+            value=f"*{self._shorten_title(song_title)}*",
+            inline=False,
+        )
         verb = (
             "Previously requested by" if folder == "prev_requests" else "Requested by"
         )
@@ -5586,7 +5605,8 @@ Script:
             upcoming = list(self.recent_song_queue)[-queue_len:]
             if upcoming:
                 queue_text = "\n".join(
-                    f"{i + 1}. *{title}*" for i, title in enumerate(upcoming)
+                    f"{i + 1}. *{self._shorten_title(title)}*"
+                    for i, title in enumerate(upcoming)
                 )
             else:
                 queue_text = f"{queue_len} song(s) queued"
@@ -5600,7 +5620,7 @@ Script:
 
         embeds = [embed]
         for extra in (
-            await self._build_top_played_embed(),
+            await self._build_recently_played_embed(song_title),
             await self._build_top_requested_embed(),
         ):
             if extra is not None:
