@@ -5391,7 +5391,11 @@ Script:
     PLAY_TRACK_FOLDERS = frozenset(
         {"prev_requests", "cache", "event_songs", "race_songs"}
     )
-    TOP_PLAYED_TITLE_CHARS = 64
+    # One cap for every place a track name is rendered: now playing, up next,
+    # Recently Played and Top Requested. YouTube titles run 100+ chars and
+    # Discord wraps them into a wall, so they are clipped in the middle of the
+    # tail, not the useful part.
+    TRACK_TITLE_MAX_CHARS = 48
     # Same window for the requested panel so both rankings cover one period.
     TOP_REQUESTED_WINDOW_DAYS: int | None = 14
     # DJ Annie's auto-queue writes song_requests rows under this name; they are
@@ -5418,9 +5422,10 @@ Script:
 
     @classmethod
     def _shorten_title(cls, title: str) -> str:
-        if len(title) <= cls.TOP_PLAYED_TITLE_CHARS:
+        """Clip a track name to TRACK_TITLE_MAX_CHARS, ellipsis included."""
+        if len(title) <= cls.TRACK_TITLE_MAX_CHARS:
             return title
-        return title[: cls.TOP_PLAYED_TITLE_CHARS - 1].rstrip() + "…"
+        return title[: cls.TRACK_TITLE_MAX_CHARS - 1].rstrip() + "…"
 
     @classmethod
     def _leaderboard_description(cls, rows: list[dict], count_key: str, unit: str) -> str:
@@ -5554,7 +5559,11 @@ Script:
             title="📻 AMC Radio",
             color=discord.Color.yellow(),
         )
-        embed.add_field(name="Currently Playing", value=f"*{song_title}*", inline=False)
+        embed.add_field(
+            name="Currently Playing",
+            value=f"*{self._shorten_title(song_title)}*",
+            inline=False,
+        )
         verb = (
             "Previously requested by" if folder == "prev_requests" else "Requested by"
         )
@@ -5596,7 +5605,8 @@ Script:
             upcoming = list(self.recent_song_queue)[-queue_len:]
             if upcoming:
                 queue_text = "\n".join(
-                    f"{i + 1}. *{title}*" for i, title in enumerate(upcoming)
+                    f"{i + 1}. *{self._shorten_title(title)}*"
+                    for i, title in enumerate(upcoming)
                 )
             else:
                 queue_text = f"{queue_len} song(s) queued"

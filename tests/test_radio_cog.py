@@ -3289,8 +3289,23 @@ async def test_build_recently_played_embed(cog):
 
     # Long YouTube titles are shortened so all ten rows fit.
     long_title = "A Very Long YouTube Title " * 5
-    assert len(RadioCog._shorten_title(long_title)) == RadioCog.TOP_PLAYED_TITLE_CHARS
+    assert len(RadioCog._shorten_title(long_title)) == RadioCog.TRACK_TITLE_MAX_CHARS
     assert RadioCog._shorten_title(long_title).endswith("…")
+
+
+def test_shorten_title_boundary():
+    """One shared cap for every title the panel renders."""
+    short = "KiLLKiSS"
+    assert RadioCog._shorten_title(short) == short
+
+    exact = "x" * RadioCog.TRACK_TITLE_MAX_CHARS
+    assert RadioCog._shorten_title(exact) == exact
+
+    over = "y" * (RadioCog.TRACK_TITLE_MAX_CHARS + 1)
+    clipped = RadioCog._shorten_title(over)
+    assert len(clipped) == RadioCog.TRACK_TITLE_MAX_CHARS
+    assert clipped.endswith("…")
+    assert RadioCog.TRACK_TITLE_MAX_CHARS == 48
 
 
 def test_relative_age_labels():
