@@ -1184,6 +1184,9 @@
                 # this service at amc-bot's store file (single shared list).
                 ANNOUNCEMENTS_DB_PATH = "/var/lib/amc-bots/bot/announcements.db";
                 DEFAULT_AI_MODEL = "deepseek/deepseek-v4-flash-0731:nitro";
+                # Proactive song offers for frequent requesters (the offer
+                # loop lives in this cog). Set to "false" to switch off.
+                SONG_OFFERS_ENABLED = "true";
                 # Host Web API password (game 0.7.20+ fails closed: every
                 # request carrying an empty password is rejected, which killed
                 # all in-game DJ replies/announcements). Must match
