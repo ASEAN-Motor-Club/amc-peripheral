@@ -150,13 +150,14 @@
           # Services resolve this stable symlink at start time. CI publishes a
           # new Nix closure and flips the link without a nixos-rebuild; the
           # flake package remains the first-boot fallback.
-          releaseBin = name: pkgs.writeShellScript "amc-workshop-release-${name}" ''
-            release="${cfg.workshop.releaseRoot}/bin/${name}"
-            if [ -x "$release" ]; then
-              exec "$release" "$@"
-            fi
-            exec "${self.packages.${pkgs.system}.default}/bin/${name}" "$@"
-          '';
+          releaseBin = name:
+            pkgs.writeShellScript "amc-workshop-release-${name}" ''
+              release="${cfg.workshop.releaseRoot}/bin/${name}"
+              if [ -x "$release" ]; then
+                exec "$release" "$@"
+              fi
+              exec "${self.packages.${pkgs.system}.default}/bin/${name}" "$@"
+            '';
           # The SvelteKit dashboard ships from the separate amc-dashboard
           # repo's release pipeline, not from this flake. The unit executes
           # this stable symlink and fails loudly (vhost stays 502) until a
@@ -971,9 +972,11 @@
                   "AMC_WORKSHOP_PORT=${toString cfg.workshop.port}"
                   "AMC_WORKSHOP_PUBLIC_URL=${cfg.workshop.publicScheme}://${cfg.workshop.publicHost}"
                 ];
-                EnvironmentFile = lib.optional (
-                  cfg.workshop.environmentFile != null
-                ) cfg.workshop.environmentFile;
+                EnvironmentFile =
+                  lib.optional (
+                    cfg.workshop.environmentFile != null
+                  )
+                  cfg.workshop.environmentFile;
               };
               script = ''
                 exec ${releaseBin "amc_workshop"}
@@ -1031,39 +1034,38 @@
               '';
             };
 
-            systemd.services.amc-workshop-viewer-origin =
-              lib.mkIf (cfg.workshop.enable && cfg.workshop.viewerOrigin.enable) {
-                description = "Private viewer origin for remote snapshot renderers";
-                wantedBy = ["multi-user.target"];
-                after = ["network.target" "amc-workshop-web.service"];
-                requires = ["amc-workshop-web.service"];
-                serviceConfig = {
-                  Type = "simple";
-                  User = cfg.workshop.user;
-                  Group = cfg.workshop.group;
-                  Restart = "always";
-                  RestartSec = "5";
-                  ProtectSystem = "strict";
-                  ProtectHome = true;
-                  PrivateTmp = true;
-                  NoNewPrivileges = true;
-                  MemoryMax = "512M";
-                  ReadOnlyPaths = [cfg.workshop.viewerRoot];
-                  Environment = [
-                    "AMC_WORKSHOP_VIEWER_ROOT=${cfg.workshop.viewerRoot}"
-                    "AMC_VIEWER_ORIGIN_BIND=${cfg.workshop.viewerOrigin.bind}"
-                    "AMC_VIEWER_ORIGIN_PORT=${
-                      toString cfg.workshop.viewerOrigin.port
-                    }"
-                    "AMC_WORKSHOP_ORIGIN_UPSTREAM=http://127.0.0.1:${
-                      toString cfg.workshop.port
-                    }"
-                  ];
-                };
-                script = ''
-                  exec ${releaseBin "amc_workshop_viewer_origin"}
-                '';
+            systemd.services.amc-workshop-viewer-origin = lib.mkIf (cfg.workshop.enable && cfg.workshop.viewerOrigin.enable) {
+              description = "Private viewer origin for remote snapshot renderers";
+              wantedBy = ["multi-user.target"];
+              after = ["network.target" "amc-workshop-web.service"];
+              requires = ["amc-workshop-web.service"];
+              serviceConfig = {
+                Type = "simple";
+                User = cfg.workshop.user;
+                Group = cfg.workshop.group;
+                Restart = "always";
+                RestartSec = "5";
+                ProtectSystem = "strict";
+                ProtectHome = true;
+                PrivateTmp = true;
+                NoNewPrivileges = true;
+                MemoryMax = "512M";
+                ReadOnlyPaths = [cfg.workshop.viewerRoot];
+                Environment = [
+                  "AMC_WORKSHOP_VIEWER_ROOT=${cfg.workshop.viewerRoot}"
+                  "AMC_VIEWER_ORIGIN_BIND=${cfg.workshop.viewerOrigin.bind}"
+                  "AMC_VIEWER_ORIGIN_PORT=${
+                    toString cfg.workshop.viewerOrigin.port
+                  }"
+                  "AMC_WORKSHOP_ORIGIN_UPSTREAM=http://127.0.0.1:${
+                    toString cfg.workshop.port
+                  }"
+                ];
               };
+              script = ''
+                exec ${releaseBin "amc_workshop_viewer_origin"}
+              '';
+            };
 
             # The origin is a private service: keep the port off the public
             # interface and only open it on the tailnet.
@@ -1076,12 +1078,10 @@
                 return = "301 /workshop/";
               };
               "/workshop/" = {
-                proxyPass =
-                  "http://127.0.0.1:${toString cfg.workshop.port}/workshop/";
+                proxyPass = "http://127.0.0.1:${toString cfg.workshop.port}/workshop/";
               };
               "/workshop/snapshots/" = {
-                proxyPass =
-                  "http://127.0.0.1:${toString cfg.workshop.port}/workshop/snapshots/";
+                proxyPass = "http://127.0.0.1:${toString cfg.workshop.port}/workshop/snapshots/";
                 extraConfig = ''
                   expires 1h;
                   add_header Cache-Control "public, max-age=3600";
@@ -1107,19 +1107,16 @@
                 '';
               };
               "/api/workshop/" = {
-                proxyPass =
-                  "http://127.0.0.1:${toString cfg.workshop.port}/api/workshop/";
+                proxyPass = "http://127.0.0.1:${toString cfg.workshop.port}/api/workshop/";
               };
             };
 
             # Keep a memorable hostname working without duplicating the app.
-            services.nginx.virtualHosts.${cfg.workshop.aliasHost} =
-              lib.mkIf cfg.workshop.enable {
-                enableACME = true;
-                forceSSL = true;
-                locations."/".return =
-                  "301 https://${cfg.workshop.publicHost}/workshop/";
-              };
+            services.nginx.virtualHosts.${cfg.workshop.aliasHost} = lib.mkIf cfg.workshop.enable {
+              enableACME = true;
+              forceSSL = true;
+              locations."/".return = "301 https://${cfg.workshop.publicHost}/workshop/";
+            };
 
             # Player dashboard. Owns its loopback port (no socket activation):
             # HOST is the binding, so a misconfiguration cannot expose the
@@ -1146,9 +1143,11 @@
                   "ORIGIN=${cfg.dashboard.publicUrl}"
                   "NODE_ENV=production"
                 ];
-                EnvironmentFile = lib.optional (
-                  cfg.dashboard.environmentFile != null
-                ) cfg.dashboard.environmentFile;
+                EnvironmentFile =
+                  lib.optional (
+                    cfg.dashboard.environmentFile != null
+                  )
+                  cfg.dashboard.environmentFile;
               };
               script = ''
                 exec ${dashboardNode}
