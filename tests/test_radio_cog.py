@@ -64,6 +64,9 @@ async def test_radio_tasks_exist(cog):
     assert hasattr(cog, "refresh_activity")
     assert isinstance(cog.refresh_activity, tasks.Loop)
 
+    assert hasattr(cog, "proactive_song_offers")
+    assert isinstance(cog.proactive_song_offers, tasks.Loop)
+
     assert hasattr(cog, "wiki_background_ingest")
     assert isinstance(cog.wiki_background_ingest, tasks.Loop)
 
@@ -81,6 +84,7 @@ async def test_radio_cog_load_starts_tasks(cog, monkeypatch):
     cog.update_current_song_embed.start = MagicMock()
     cog.auto_queue_trending.start = MagicMock()
     cog.refresh_activity.start = MagicMock()
+    cog.proactive_song_offers.start = MagicMock()
     cog.wiki_background_ingest.start = MagicMock()
     cog.wiki_daily_lint.start = MagicMock()
     cog.wiki_daily_export.start = MagicMock()
@@ -102,6 +106,7 @@ async def test_radio_cog_load_starts_tasks(cog, monkeypatch):
     cog.update_current_song_embed.start.assert_called_once()
     cog.auto_queue_trending.start.assert_called_once()
     cog.refresh_activity.start.assert_called_once()
+    cog.proactive_song_offers.start.assert_called_once()
     cog.wiki_background_ingest.start.assert_called_once()
     cog.wiki_daily_lint.start.assert_called_once()
     cog.wiki_daily_export.start.assert_called_once()
@@ -121,6 +126,7 @@ async def test_radio_cog_unload_cancels_tasks(cog):
     cog.update_current_song_embed.cancel = MagicMock()
     cog.auto_queue_trending.cancel = MagicMock()
     cog.refresh_activity.cancel = MagicMock()
+    cog.proactive_song_offers.cancel = MagicMock()
     cog.wiki_background_ingest.cancel = MagicMock()
     cog.wiki_daily_lint.cancel = MagicMock()
     cog.wiki_daily_export.cancel = MagicMock()
@@ -138,6 +144,7 @@ async def test_radio_cog_unload_cancels_tasks(cog):
     cog.update_current_song_embed.cancel.assert_called_once()
     cog.auto_queue_trending.cancel.assert_called_once()
     cog.refresh_activity.cancel.assert_called_once()
+    cog.proactive_song_offers.cancel.assert_called_once()
     cog.wiki_background_ingest.cancel.assert_called_once()
     cog.wiki_daily_lint.cancel.assert_called_once()
     cog.wiki_daily_export.cancel.assert_called_once()
@@ -214,6 +221,7 @@ async def test_cog_load_starts_auto_queue(cog):
     cog.update_current_song_embed.start = MagicMock()
     cog.auto_queue_trending.start = MagicMock()
     cog.refresh_activity.start = MagicMock()
+    cog.proactive_song_offers.start = MagicMock()
     cog.wiki_background_ingest.start = MagicMock()
     cog.wiki_daily_lint.start = MagicMock()
     cog.wiki_daily_export.start = MagicMock()
@@ -238,6 +246,7 @@ async def test_cog_unload_cancels_auto_queue(cog):
     cog.update_current_song_embed.cancel = MagicMock()
     cog.auto_queue_trending.cancel = MagicMock()
     cog.refresh_activity.cancel = MagicMock()
+    cog.proactive_song_offers.cancel = MagicMock()
     cog.wiki_background_ingest.cancel = MagicMock()
     cog.wiki_daily_lint.cancel = MagicMock()
     cog.wiki_daily_export.cancel = MagicMock()
@@ -274,6 +283,7 @@ async def test_cog_load_starts_wiki_tasks(cog):
     cog.update_current_song_embed.start = MagicMock()
     cog.auto_queue_trending.start = MagicMock()
     cog.refresh_activity.start = MagicMock()
+    cog.proactive_song_offers.start = MagicMock()
     cog.wiki_background_ingest.start = MagicMock()
     cog.wiki_daily_lint.start = MagicMock()
     cog.wiki_daily_export.start = MagicMock()
@@ -301,6 +311,7 @@ async def test_cog_unload_cancels_wiki_tasks(cog):
     cog.update_current_song_embed.cancel = MagicMock()
     cog.auto_queue_trending.cancel = MagicMock()
     cog.refresh_activity.cancel = MagicMock()
+    cog.proactive_song_offers.cancel = MagicMock()
     cog.wiki_background_ingest.cancel = MagicMock()
     cog.wiki_daily_lint.cancel = MagicMock()
     cog.wiki_daily_export.cancel = MagicMock()
@@ -3547,6 +3558,409 @@ async def test_refresh_activity_updates_snapshot_and_preserves_on_failure(
     cog.lq.get_queue_length = AsyncMock(side_effect=RuntimeError("liquidsoap down"))
     await cog.refresh_activity()
     assert cog._activity == prior_snapshot
+
+
+# --- Proactive Song Offers Tests ---
+
+
+def _seed_frequent_player(cog, name: str, titles: list[str], count: int = 5):
+    """Insert ``count`` historical requests within 14d (with >=1 within 72h, >6h old)."""
+    from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc)
+    for i in range(count):
+        title = titles[i % len(titles)]
+        # Keep requests >6h old so they don't trigger the 6h repeat cooldown,
+        # while the newest (10h ago) is well within the 72h recency requirement.
+        ts = now - timedelta(hours=10 + i * 24)
+        cog.db.db["song_requests"].insert({
+            "discord_id": None,
+            "song_title": title,
+            "song_url": f"https://example.com/{i}",
+            "requester_name": name,
+            "requested_at": ts.isoformat(),
+        })
+
+
+@pytest.mark.asyncio
+async def test_proactive_offers_disabled_does_nothing(cog, monkeypatch):
+    """Kill switch SONG_OFFERS_ENABLED=False exits immediately."""
+    from amc_peripheral.radio import radio_cog
+
+    monkeypatch.setattr(radio_cog, "SONG_OFFERS_ENABLED", False)
+    cog.lq.get_queue_length = AsyncMock(return_value=0)
+    announce = AsyncMock()
+    monkeypatch.setattr(radio_cog, "announce_in_game", announce)
+
+    await cog.proactive_song_offers()
+
+    cog.lq.get_queue_length.assert_not_awaited()
+    announce.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_proactive_offers_skips_when_queue_non_empty_or_none(cog, monkeypatch):
+    """Hard gate: no offer when queue_len > 0 or queue_len is None."""
+    from amc_peripheral.radio import radio_cog
+
+    monkeypatch.setattr(radio_cog, "SONG_OFFERS_ENABLED", True)
+    _seed_frequent_player(cog, "DriverA", ["Artist A - Track A"], count=6)
+    announce = AsyncMock()
+    monkeypatch.setattr(radio_cog, "announce_in_game", announce)
+    monkeypatch.setattr(
+        radio_cog,
+        "game_api_request",
+        AsyncMock(return_value={"data": {"1": {"name": "DriverA"}}}),
+    )
+
+    cog.lq.get_queue_length = AsyncMock(return_value=1)
+    await cog.proactive_song_offers()
+    announce.assert_not_awaited()
+
+    cog.lq.get_queue_length = AsyncMock(return_value=None)
+    await cog.proactive_song_offers()
+    announce.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_proactive_offers_candidate_filter_and_exclusions(cog):
+    """Excludes recent queue, 6h requests, 24h auto-queued, banned, offline, and infrequent."""
+    from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc)
+    # Banned frequent player
+    cog.banned_requesters = ["BannedDriver"]
+    _seed_frequent_player(cog, "BannedDriver", ["Artist B - Banned Song"], count=6)
+    # Offline frequent player
+    _seed_frequent_player(cog, "OfflineDriver", ["Artist O - Offline Song"], count=6)
+    # Infrequent online player (only 3 requests)
+    _seed_frequent_player(cog, "CasualDriver", ["Artist C - Casual Song"], count=3)
+    # Stale online player (5 requests, all older than 72h)
+    for i in range(5):
+        cog.db.db["song_requests"].insert({
+            "discord_id": None,
+            "song_title": "Artist S - Stale Song",
+            "song_url": f"u{i}",
+            "requester_name": "StaleDriver",
+            "requested_at": (now - timedelta(days=5 + i)).isoformat(),
+        })
+    # Eligible online frequent player
+    _seed_frequent_player(
+        cog,
+        "EligibleDriver",
+        [
+            "Recent Queue Track",
+            "Recent 6h Track",
+            "Auto Queued Track",
+            "Artist E - Clean Track",
+        ],
+        count=8,
+    )
+
+    # Mark three of EligibleDriver's tracks as excluded via the three cooldown sources
+    cog.recent_song_queue.append("  RECENT QUEUE TRACK  ")
+    cog.db.db["song_requests"].insert({
+        "discord_id": None,
+        "song_title": "recent 6h track",
+        "song_url": "u_recent",
+        "requester_name": "SomeoneElse",
+        "requested_at": (now - timedelta(hours=1)).isoformat(),
+    })
+    cog.db.add_auto_queue("AUTO QUEUED TRACK")
+
+    habits = cog.db.get_requester_habits(days=30, window_days=14)
+    online = ["banneddriver", "CasualDriver", "StaleDriver", "eligibledriver"]
+    candidates = cog._filter_offer_candidates(online, habits)
+    assert [c["online_name"] for c in candidates] == ["eligibledriver"]
+
+    excluded = cog._get_excluded_offer_titles()
+    assert cog._normalize_song_title("Recent Queue Track") in excluded
+    assert cog._normalize_song_title("Recent 6h Track") in excluded
+    assert cog._normalize_song_title("Auto Queued Track") in excluded
+    assert cog._normalize_song_title("Artist E - Clean Track") not in excluded
+
+
+@pytest.mark.asyncio
+async def test_proactive_offers_weighted_pick_excludes_recent_24h_and_hourly_cap(
+    cog, monkeypatch
+):
+    """Weighted pick skips players offered within 24h and respects the 3/hr global cap."""
+    import random
+    from amc_peripheral.radio import radio_cog
+
+    monkeypatch.setattr(radio_cog, "SONG_OFFERS_ENABLED", True)
+    monkeypatch.setattr(radio_cog, "LASTFM_API_KEY", "")
+    _seed_frequent_player(cog, "HeavyPlayer", ["Artist H - Heavy Hit"], count=12)
+    _seed_frequent_player(cog, "LightPlayer", ["Artist L - Light Hit"], count=5)
+
+    # HeavyPlayer already got an offer recently -> must be excluded for 24h
+    cog.db.add_pending_offer("HeavyPlayer", ["Artist H - Heavy Hit"], ttl_minutes=10)
+
+    cog.lq.get_queue_length = AsyncMock(return_value=0)
+    monkeypatch.setattr(
+        radio_cog,
+        "game_api_request",
+        AsyncMock(
+            return_value={
+                "data": {
+                    "1": {"name": "HeavyPlayer"},
+                    "2": {"name": "LightPlayer"},
+                }
+            }
+        ),
+    )
+    announce = AsyncMock()
+    monkeypatch.setattr(radio_cog, "announce_in_game", announce)
+
+    random.seed(42)
+    await cog.proactive_song_offers()
+
+    announce.assert_awaited_once()
+    sent_text = announce.call_args.args[1]
+    assert "LightPlayer" in sent_text
+    assert "Artist L - Light Hit" in sent_text
+    assert "1." not in sent_text  # no numbered list
+
+    # Global hourly cap (default 3): add one more to reach 3 total in the last hour
+    cog.db.add_pending_offer("ThirdPlayer", ["Artist T - Track"], ttl_minutes=10)
+    _seed_frequent_player(cog, "FourthPlayer", ["Artist F - Track"], count=6)
+    cog._habits_cached_at = 0.0
+    monkeypatch.setattr(
+        radio_cog,
+        "game_api_request",
+        AsyncMock(return_value={"data": {"4": {"name": "FourthPlayer"}}}),
+    )
+    announce.reset_mock()
+    await cog.proactive_song_offers()
+    announce.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_proactive_offers_batch_size_one_or_two_and_no_duplicates(
+    cog, monkeypatch
+):
+    """Batch size is 1 or 2 (coin flip) and never duplicates a title."""
+    from amc_peripheral.radio import radio_cog
+
+    monkeypatch.setattr(radio_cog, "SONG_OFFERS_ENABLED", True)
+    monkeypatch.setattr(radio_cog, "LASTFM_API_KEY", "fake-key")
+    _seed_frequent_player(cog, "DriverOne", ["Artist A - My Song"], count=6)
+    _seed_frequent_player(cog, "DriverTwo", ["Artist B - Second Song"], count=6)
+
+    cog.lq.get_queue_length = AsyncMock(return_value=0)
+    announce = AsyncMock()
+    monkeypatch.setattr(radio_cog, "announce_in_game", announce)
+
+    # Mock Last.fm HTTP response returning a duplicate + a fresh similar track
+    class _FakeResp:
+        def __init__(self, payload):
+            self._payload = payload
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def json(self):
+            return self._payload
+
+    def _fake_get(url, params=None):
+        return _FakeResp({
+            "similartracks": {
+                "track": [
+                    {"artist": {"name": "artist a"}, "name": "my song"},  # duplicate!
+                    {"artist": {"name": "Electro-Light"}, "name": "Symbolism"},
+                ]
+            }
+        })
+
+    cog.bot.http_session = MagicMock()
+    cog.bot.http_session.get = MagicMock(side_effect=_fake_get)
+
+    # Case 1: coin flip -> batch size 2
+    monkeypatch.setattr(
+        radio_cog,
+        "game_api_request",
+        AsyncMock(return_value={"data": {"1": {"name": "DriverOne"}}}),
+    )
+    monkeypatch.setattr(
+        radio_cog.random,
+        "choice",
+        lambda seq: True if seq == [True, False] else seq[0],
+    )
+    await cog.proactive_song_offers()
+    offer1 = cog.db.get_pending_offer("DriverOne")
+    assert offer1 is not None
+    assert len(offer1["songs"]) == 2
+    assert offer1["songs"] == ["Artist A - My Song", "Electro-Light - Symbolism"]
+    assert len({cog._normalize_song_title(s) for s in offer1["songs"]}) == 2
+
+    # Case 2: coin flip -> batch size 1
+    monkeypatch.setattr(
+        radio_cog,
+        "game_api_request",
+        AsyncMock(return_value={"data": {"2": {"name": "DriverTwo"}}}),
+    )
+    monkeypatch.setattr(
+        radio_cog.random,
+        "choice",
+        lambda seq: False if seq == [True, False] else seq[0],
+    )
+    await cog.proactive_song_offers()
+    offer2 = cog.db.get_pending_offer("DriverTwo")
+    assert offer2 is not None
+    assert offer2["songs"] == ["Artist B - Second Song"]
+
+
+@pytest.mark.asyncio
+async def test_proactive_offers_accept_right_player_only_and_no_double_queue(
+    cog, mock_bot, monkeypatch
+):
+    """@annie yes queues for the addressed player only and never double-queues."""
+    import asyncio
+    from amc_peripheral.radio import radio_cog
+
+    monkeypatch.setattr(radio_cog, "GAME_CHAT_CHANNEL_ID", 42)
+    announce = AsyncMock()
+    monkeypatch.setattr(radio_cog, "announce_in_game", announce)
+    cog.request_song = AsyncMock(side_effect=lambda q, **kw: (q, None))
+    cog._handle_annie_chat_ingame = AsyncMock()
+
+    scheduled: list[asyncio.Task] = []
+    mock_bot.loop.create_task = lambda coro: (
+        scheduled.append(asyncio.create_task(coro)) or scheduled[-1]
+    )
+
+    cog.db.add_pending_offer(
+        "TargetPlayer",
+        ["Artist A - Song 1", "Artist B - Song 2"],
+        ttl_minutes=10,
+    )
+
+    def _make_msg(player: str, text: str):
+        m = MagicMock()
+        m.author = MagicMock()
+        m.author.id = 99999
+        m.mentions = []
+        m.channel = MagicMock()
+        m.channel.id = 42
+        m.content = f"**{player}:** {text}"
+        return m
+
+    # Wrong player saying yes -> must NOT queue offer; falls through to LLM
+    await cog.on_message(_make_msg("OtherPlayer", "@annie yes"))
+    await asyncio.gather(*scheduled)
+    scheduled.clear()
+    cog.request_song.assert_not_awaited()
+    cog._handle_annie_chat_ingame.assert_awaited_once()
+    cog._handle_annie_chat_ingame.reset_mock()
+
+    # Right player saying yes -> queues both songs with bypass_throttling=False
+    await cog.on_message(_make_msg("targetplayer", "@annie Yeah!"))
+    await asyncio.gather(*scheduled)
+    scheduled.clear()
+    assert cog.request_song.await_count == 2
+    cog.request_song.assert_any_await(
+        "Artist A - Song 1",
+        requester="targetplayer",
+        discord_id=None,
+        bypass_throttling=False,
+    )
+    cog.request_song.assert_any_await(
+        "Artist B - Song 2",
+        requester="targetplayer",
+        discord_id=None,
+        bypass_throttling=False,
+    )
+    cog._handle_annie_chat_ingame.assert_not_awaited()
+
+    # Second affirmative from the same player -> must NOT double-queue
+    cog.request_song.reset_mock()
+    await cog.on_message(_make_msg("TargetPlayer", "@annie yes"))
+    await asyncio.gather(*scheduled)
+    scheduled.clear()
+    cog.request_song.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_proactive_offers_expired_does_not_queue(cog, mock_bot, monkeypatch):
+    """Expired offer is ignored on @annie yes and falls through to LLM."""
+    import asyncio
+    from datetime import datetime, timezone
+    from amc_peripheral.radio import radio_cog
+
+    monkeypatch.setattr(radio_cog, "GAME_CHAT_CHANNEL_ID", 42)
+    cog.request_song = AsyncMock()
+    cog._handle_annie_chat_ingame = AsyncMock()
+
+    scheduled: list[asyncio.Task] = []
+    mock_bot.loop.create_task = lambda coro: (
+        scheduled.append(asyncio.create_task(coro)) or scheduled[-1]
+    )
+
+    past = datetime.now(timezone.utc) - timedelta(minutes=20)
+    cog.db.add_pending_offer("ExpiredPlayer", ["Artist X - Old Offer"], ttl_minutes=10, now=past)
+
+    msg = MagicMock()
+    msg.author = MagicMock()
+    msg.author.id = 99999
+    msg.mentions = []
+    msg.channel = MagicMock()
+    msg.channel.id = 42
+    msg.content = "**ExpiredPlayer:** @annie yes"
+
+    await cog.on_message(msg)
+    await asyncio.gather(*scheduled)
+
+    cog.request_song.assert_not_awaited()
+    cog._handle_annie_chat_ingame.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_proactive_offers_decline_silent_and_unrelated_falls_through(
+    cog, mock_bot, monkeypatch
+):
+    """Declining marks offer declined silently; unrelated questions fall through."""
+    import asyncio
+    from amc_peripheral.radio import radio_cog
+
+    monkeypatch.setattr(radio_cog, "GAME_CHAT_CHANNEL_ID", 42)
+    cog.request_song = AsyncMock()
+    cog._handle_annie_chat_ingame = AsyncMock()
+
+    scheduled: list[asyncio.Task] = []
+    mock_bot.loop.create_task = lambda coro: (
+        scheduled.append(asyncio.create_task(coro)) or scheduled[-1]
+    )
+
+    cog.db.add_pending_offer("PlayerOne", ["Artist A - Song 1"], ttl_minutes=10)
+
+    def _make_msg(player: str, text: str):
+        m = MagicMock()
+        m.author = MagicMock()
+        m.author.id = 99999
+        m.mentions = []
+        m.channel = MagicMock()
+        m.channel.id = 42
+        m.content = f"**{player}:** {text}"
+        return m
+
+    # Unrelated question falls through and leaves offer pending
+    await cog.on_message(_make_msg("PlayerOne", "@annie what is playing right now?"))
+    await asyncio.gather(*scheduled)
+    scheduled.clear()
+    cog._handle_annie_chat_ingame.assert_awaited_once()
+    assert cog.db.get_pending_offer("PlayerOne") is not None
+
+    # Decline marks declined silently (no queue, no LLM)
+    cog._handle_annie_chat_ingame.reset_mock()
+    await cog.on_message(_make_msg("PlayerOne", "@annie nevermind"))
+    assert scheduled == []
+    cog.request_song.assert_not_awaited()
+    cog._handle_annie_chat_ingame.assert_not_awaited()
+    assert cog.db.get_pending_offer("PlayerOne") is None
+
 
 
 

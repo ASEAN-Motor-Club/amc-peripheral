@@ -146,6 +146,18 @@ SONG_ACTIVITY_REFRESH_SECONDS = int(
     os.environ.get("SONG_ACTIVITY_REFRESH_SECONDS", "60")
 )
 
+# Radio Proactive Song Offers
+SONG_OFFERS_ENABLED = os.environ.get(
+    "SONG_OFFERS_ENABLED", "false"
+).strip().lower() in ("1", "true", "yes", "on")
+OFFER_INTERVAL_MIN = int(os.environ.get("OFFER_INTERVAL_MIN", "15"))
+OFFER_MAX_PER_HOUR = int(os.environ.get("OFFER_MAX_PER_HOUR", "3"))
+OFFER_COOLDOWN_HOURS = int(os.environ.get("OFFER_COOLDOWN_HOURS", "24"))
+OFFER_TTL_MINUTES = int(os.environ.get("OFFER_TTL_MINUTES", "10"))
+FREQUENT_MIN_REQUESTS = int(os.environ.get("FREQUENT_MIN_REQUESTS", "5"))
+FREQUENT_WINDOW_DAYS = int(os.environ.get("FREQUENT_WINDOW_DAYS", "14"))
+FREQUENT_RECENT_HOURS = int(os.environ.get("FREQUENT_RECENT_HOURS", "72"))
+
 # Game Database
 GAME_DB_PATH = os.environ.get("GAME_DB_PATH", "/var/lib/motortown/gamedata.db")
 

@@ -310,3 +310,110 @@ def test_get_recent_plays_respects_limit(db):
     assert len(recent) == 5
     assert recent[0]["song_title"] == "Track 11"
     assert recent[-1]["song_title"] == "Track 7"
+
+
+def test_get_requester_habits_aggregation(db):
+    """Habit query aggregates counts by requester (case-insensitive) and top titles."""
+    from datetime import datetime, timezone, timedelta
+
+    now = datetime(2026, 12, 5, 12, 0, 0, tzinfo=timezone.utc)
+    rows = [
+        # Alice: 3 in 14d (2 within 7d), 1 older (20d ago), mixed casing
+        ("Alice", "Artist A - Hit One", "url1", now - timedelta(hours=2)),
+        ("alice", "Artist A - Hit One", "url1", now - timedelta(days=2)),
+        ("ALICE", "Artist B - Track Two", "url2", now - timedelta(days=10)),
+        ("Alice", "Artist C - Old Track", "url3", now - timedelta(days=20)),
+        # Older than 30d: excluded
+        ("Alice", "Ancient Track", "url4", now - timedelta(days=40)),
+        # Bob: 1 request
+        ("Bob", "Artist D - Solo", "url5", now - timedelta(days=1)),
+        # Automated DJ Annie: excluded
+        ("DJ Annie", "Trending Hit", "url6", now - timedelta(hours=1)),
+    ]
+    for name, title, url, ts in rows:
+        db.db["song_requests"].insert({
+            "discord_id": None,
+            "song_title": title,
+            "song_url": url,
+            "requester_name": name,
+            "requested_at": ts.isoformat(),
+        })
+
+    habits = db.get_requester_habits(days=30, window_days=14, now=now)
+    names = [h["requester_name"].lower() for h in habits]
+    assert "dj annie" not in names
+    assert names == ["alice", "bob"]
+
+    alice = habits[0]
+    assert alice["request_count"] == 4
+    assert alice["count_window"] == 3
+    assert alice["count_7d"] == 2
+    assert alice["last_requested_at"] == (now - timedelta(hours=2)).isoformat()
+    assert alice["top_titles"][0]["song_title"] == "Artist A - Hit One"
+    assert alice["top_titles"][0]["count"] == 2
+
+
+def test_get_recent_played_titles(db):
+    """Recent played/requested titles respect the hour window."""
+    from datetime import datetime, timezone, timedelta
+
+    now = datetime(2026, 12, 5, 12, 0, 0, tzinfo=timezone.utc)
+    db.db["song_requests"].insert({
+        "discord_id": None,
+        "song_title": "Fresh Request",
+        "song_url": "u1",
+        "requester_name": "Alice",
+        "requested_at": (now - timedelta(hours=2)).isoformat(),
+    })
+    db.db["song_requests"].insert({
+        "discord_id": None,
+        "song_title": "Stale Request",
+        "song_url": "u2",
+        "requester_name": "Alice",
+        "requested_at": (now - timedelta(hours=8)).isoformat(),
+    })
+    db.db["song_plays"].insert({
+        "song_title": "Fresh Play",
+        "played_at": (now - timedelta(hours=1)).isoformat(),
+    })
+
+    recent = set(db.get_recent_played_titles(hours=6, now=now))
+    assert "Fresh Request" in recent
+    assert "Fresh Play" in recent
+    assert "Stale Request" not in recent
+
+
+def test_pending_offers_lifecycle_and_rate_limits(db):
+    """Pending offers persist, expire, update status cleanly, and enforce counts."""
+    from datetime import datetime, timezone, timedelta
+
+    now = datetime(2026, 12, 5, 12, 0, 0, tzinfo=timezone.utc)
+    offer_id = db.add_pending_offer(
+        "DriverOne",
+        ["Artist A - Song 1", "Artist B - Song 2"],
+        ttl_minutes=10,
+        now=now,
+    )
+    assert offer_id is not None
+
+    # Active and case-insensitive lookup
+    fetched = db.get_pending_offer("driverone", now=now + timedelta(minutes=5))
+    assert fetched is not None
+    assert fetched["id"] == offer_id
+    assert fetched["songs"] == ["Artist A - Song 1", "Artist B - Song 2"]
+    assert fetched["status"] == "pending"
+
+    # Expired after TTL
+    assert db.get_pending_offer("DriverOne", now=now + timedelta(minutes=11)) is None
+
+    # Rate limit queries
+    assert db.count_offers_since(hours=1, now=now + timedelta(minutes=5)) == 1
+    assert db.count_offers_since(hours=1, now=now + timedelta(hours=2)) == 0
+    assert db.has_recent_offer_for_player("driverone", hours=24, now=now + timedelta(hours=12)) is True
+    assert db.has_recent_offer_for_player("driverone", hours=24, now=now + timedelta(hours=25)) is False
+    assert db.has_recent_offer_for_player("OtherPlayer", hours=24, now=now + timedelta(minutes=5)) is False
+
+    # Status update commits inside transaction and hides offer from pending lookup
+    assert db.set_offer_status(offer_id, "accepted") is True
+    assert db.db.conn.in_transaction is False
+    assert db.get_pending_offer("DriverOne", now=now + timedelta(minutes=5)) is None

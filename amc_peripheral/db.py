@@ -1,3 +1,4 @@
+import json
 from sqlite_utils import Database
 from datetime import datetime, timezone, timedelta
 
@@ -146,6 +147,22 @@ class RadioDB:
             self.db["song_plays"].create_index(["played_at"])
             # pyrefly: ignore [missing-attribute]
             self.db["song_plays"].create_index(["song_title"])
+
+        # Pending Proactive Song Offers Table
+        if "pending_offers" not in self.db.table_names():
+            # pyrefly: ignore [missing-attribute]
+            self.db["pending_offers"].create({
+                "id": int,
+                "player_name": str,
+                "songs_json": str,
+                "created_at": str,
+                "expires_at": str,
+                "status": str,  # pending, accepted, declined, expired, failed
+            }, pk="id")
+            # pyrefly: ignore [missing-attribute]
+            self.db["pending_offers"].create_index(["player_name", "status"])
+            # pyrefly: ignore [missing-attribute]
+            self.db["pending_offers"].create_index(["created_at"])
 
     def add_request(self, discord_id: str | None, song_title: str, song_url: str | None, requester_name: str) -> int | None:
         """Record a song request."""
@@ -716,3 +733,228 @@ class RadioDB:
         # pyrefly: ignore [missing-attribute]
         self.db["downloaded_songs"].delete(rows[0]["id"])
         return True
+
+    # --- Proactive Song Offers & Requester Habits ---
+
+    def get_requester_habits(
+        self,
+        days: int = 30,
+        window_days: int = 14,
+        now: datetime | None = None,
+    ) -> list[dict]:
+        """Aggregate song request habits per requester over the lookback window.
+
+        Groups case-insensitively on requester_name, excludes automated DJ Annie
+        entries, and returns each player's counts, latest timestamp, and top 10
+        requested titles.
+        """
+        ref_now = now or datetime.now(timezone.utc)
+        lookback_days = max(days, window_days)
+        lookback_cutoff = (ref_now - timedelta(days=lookback_days)).isoformat()
+        days_cutoff = (ref_now - timedelta(days=days)).isoformat()
+        window_cutoff = (ref_now - timedelta(days=window_days)).isoformat()
+        seven_day_cutoff = (ref_now - timedelta(days=7)).isoformat()
+
+        rows = list(
+            self.db.query(
+                """
+                SELECT requester_name, song_title, song_url, requested_at
+                FROM song_requests
+                WHERE requested_at >= ?
+                  AND requester_name IS NOT NULL
+                  AND TRIM(requester_name) != ''
+                  AND LOWER(TRIM(requester_name)) != 'dj annie'
+                ORDER BY requested_at DESC
+                """,
+                [lookback_cutoff],
+            )
+        )
+
+        by_player: dict[str, dict] = {}
+        for row in rows:
+            raw_name = (row["requester_name"] or "").strip()
+            if not raw_name:
+                continue
+            key = raw_name.lower()
+            ts = row["requested_at"] or ""
+            entry = by_player.get(key)
+            if entry is None:
+                entry = {
+                    "requester_name": raw_name,
+                    "request_count": 0,
+                    "count_window": 0,
+                    "count_7d": 0,
+                    "last_requested_at": ts,
+                    "_titles": {},
+                }
+                by_player[key] = entry
+            if ts >= days_cutoff:
+                entry["request_count"] += 1
+            if ts >= window_cutoff:
+                entry["count_window"] += 1
+            if ts >= seven_day_cutoff:
+                entry["count_7d"] += 1
+            if ts > entry["last_requested_at"]:
+                entry["last_requested_at"] = ts
+
+            title = (row["song_title"] or "").strip()
+            if title:
+                tkey = " ".join(title.lower().split())
+                tentry = entry["_titles"].get(tkey)
+                if tentry is None:
+                    entry["_titles"][tkey] = {
+                        "song_title": title,
+                        "song_url": row["song_url"],
+                        "count": 1,
+                        "_latest": ts,
+                    }
+                else:
+                    tentry["count"] += 1
+                    if ts > tentry["_latest"]:
+                        tentry["_latest"] = ts
+
+        habits: list[dict] = []
+        for entry in by_player.values():
+            titles_sorted = sorted(
+                entry.pop("_titles").values(),
+                key=lambda t: t["song_title"].lower(),
+            )
+            titles_sorted.sort(key=lambda t: t["_latest"], reverse=True)
+            titles_sorted.sort(key=lambda t: t["count"], reverse=True)
+            entry["top_titles"] = [
+                {
+                    "song_title": t["song_title"],
+                    "song_url": t["song_url"],
+                    "count": t["count"],
+                }
+                for t in titles_sorted[:10]
+            ]
+            habits.append(entry)
+
+        habits.sort(
+            key=lambda h: (
+                -h["count_window"],
+                -h["request_count"],
+                h["requester_name"].lower(),
+            )
+        )
+        return habits
+
+    def get_recent_played_titles(
+        self, hours: int = 6, now: datetime | None = None
+    ) -> list[str]:
+        """Return distinct song titles requested or played in the last N hours."""
+        ref_now = now or datetime.now(timezone.utc)
+        cutoff = (ref_now - timedelta(hours=hours)).isoformat()
+        rows = list(
+            self.db.query(
+                """
+                SELECT DISTINCT TRIM(song_title) AS song_title
+                FROM song_requests
+                WHERE requested_at >= ?
+                  AND song_title IS NOT NULL
+                  AND TRIM(song_title) != ''
+                UNION
+                SELECT DISTINCT TRIM(song_title) AS song_title
+                FROM song_plays
+                WHERE played_at >= ?
+                  AND song_title IS NOT NULL
+                  AND TRIM(song_title) != ''
+                """,
+                [cutoff, cutoff],
+            )
+        )
+        return [r["song_title"] for r in rows if r.get("song_title")]
+
+    def add_pending_offer(
+        self,
+        player_name: str,
+        songs: list[str],
+        ttl_minutes: int = 10,
+        now: datetime | None = None,
+    ) -> int | None:
+        """Persist a proactive song offer for a player."""
+        ref_now = now or datetime.now(timezone.utc)
+        row = {
+            "player_name": player_name.strip(),
+            "songs_json": json.dumps(list(songs)),
+            "created_at": ref_now.isoformat(),
+            "expires_at": (ref_now + timedelta(minutes=ttl_minutes)).isoformat(),
+            "status": "pending",
+        }
+        try:
+            # pyrefly: ignore [missing-attribute]
+            return self.db["pending_offers"].insert(row).last_pk
+        except Exception:
+            return None
+
+    def get_pending_offer(
+        self, player_name: str, now: datetime | None = None
+    ) -> dict | None:
+        """Return the latest unexpired pending offer for player_name, or None."""
+        ref_now = (now or datetime.now(timezone.utc)).isoformat()
+        rows = list(
+            self.db.query(
+                """
+                SELECT id, player_name, songs_json, created_at, expires_at, status
+                FROM pending_offers
+                WHERE LOWER(TRIM(player_name)) = LOWER(TRIM(?))
+                  AND status = 'pending'
+                  AND expires_at > ?
+                ORDER BY created_at DESC, id DESC
+                LIMIT 1
+                """,
+                [player_name, ref_now],
+            )
+        )
+        if not rows:
+            return None
+        row = dict(rows[0])
+        try:
+            row["songs"] = json.loads(row["songs_json"])
+        except Exception:
+            row["songs"] = []
+        return row
+
+    def set_offer_status(self, offer_id: int, status: str) -> bool:
+        """Update the status of a pending_offers row inside a transaction."""
+        with self.db.conn:
+            cur = self.db.execute(
+                "UPDATE pending_offers SET status = ? WHERE id = ?",
+                [status, offer_id],
+            )
+        return bool(cur.rowcount and cur.rowcount > 0)
+
+    def count_offers_since(
+        self, hours: float = 1, now: datetime | None = None
+    ) -> int:
+        """Count total offers created in the last N hours across all players."""
+        ref_now = now or datetime.now(timezone.utc)
+        cutoff = (ref_now - timedelta(hours=hours)).isoformat()
+        rows = list(
+            self.db.query(
+                "SELECT COUNT(*) AS cnt FROM pending_offers WHERE created_at >= ?",
+                [cutoff],
+            )
+        )
+        return int(rows[0]["cnt"]) if rows else 0
+
+    def has_recent_offer_for_player(
+        self, player_name: str, hours: float = 24, now: datetime | None = None
+    ) -> bool:
+        """Return True if an offer was created for player_name within the last N hours."""
+        ref_now = now or datetime.now(timezone.utc)
+        cutoff = (ref_now - timedelta(hours=hours)).isoformat()
+        rows = list(
+            self.db.query(
+                """
+                SELECT 1
+                FROM pending_offers
+                WHERE LOWER(TRIM(player_name)) = LOWER(TRIM(?))
+                  AND created_at >= ?
+                LIMIT 1
+                """,
+                [player_name, cutoff],
+            )
+        )
+        return bool(rows)
