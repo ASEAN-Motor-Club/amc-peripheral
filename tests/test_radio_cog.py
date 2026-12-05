@@ -61,6 +61,9 @@ async def test_radio_tasks_exist(cog):
     assert hasattr(cog, "auto_queue_trending")
     assert isinstance(cog.auto_queue_trending, tasks.Loop)
 
+    assert hasattr(cog, "refresh_activity")
+    assert isinstance(cog.refresh_activity, tasks.Loop)
+
     assert hasattr(cog, "wiki_background_ingest")
     assert isinstance(cog.wiki_background_ingest, tasks.Loop)
 
@@ -77,6 +80,7 @@ async def test_radio_cog_load_starts_tasks(cog, monkeypatch):
     cog.update_news.start = MagicMock()
     cog.update_current_song_embed.start = MagicMock()
     cog.auto_queue_trending.start = MagicMock()
+    cog.refresh_activity.start = MagicMock()
     cog.wiki_background_ingest.start = MagicMock()
     cog.wiki_daily_lint.start = MagicMock()
     cog.wiki_daily_export.start = MagicMock()
@@ -97,6 +101,7 @@ async def test_radio_cog_load_starts_tasks(cog, monkeypatch):
     cog.update_news.start.assert_called_once()
     cog.update_current_song_embed.start.assert_called_once()
     cog.auto_queue_trending.start.assert_called_once()
+    cog.refresh_activity.start.assert_called_once()
     cog.wiki_background_ingest.start.assert_called_once()
     cog.wiki_daily_lint.start.assert_called_once()
     cog.wiki_daily_export.start.assert_called_once()
@@ -115,6 +120,7 @@ async def test_radio_cog_unload_cancels_tasks(cog):
     cog.update_news.cancel = MagicMock()
     cog.update_current_song_embed.cancel = MagicMock()
     cog.auto_queue_trending.cancel = MagicMock()
+    cog.refresh_activity.cancel = MagicMock()
     cog.wiki_background_ingest.cancel = MagicMock()
     cog.wiki_daily_lint.cancel = MagicMock()
     cog.wiki_daily_export.cancel = MagicMock()
@@ -131,6 +137,7 @@ async def test_radio_cog_unload_cancels_tasks(cog):
     cog.update_news.cancel.assert_called_once()
     cog.update_current_song_embed.cancel.assert_called_once()
     cog.auto_queue_trending.cancel.assert_called_once()
+    cog.refresh_activity.cancel.assert_called_once()
     cog.wiki_background_ingest.cancel.assert_called_once()
     cog.wiki_daily_lint.cancel.assert_called_once()
     cog.wiki_daily_export.cancel.assert_called_once()
@@ -206,6 +213,7 @@ async def test_cog_load_starts_auto_queue(cog):
     cog.update_news.start = MagicMock()
     cog.update_current_song_embed.start = MagicMock()
     cog.auto_queue_trending.start = MagicMock()
+    cog.refresh_activity.start = MagicMock()
     cog.wiki_background_ingest.start = MagicMock()
     cog.wiki_daily_lint.start = MagicMock()
     cog.wiki_daily_export.start = MagicMock()
@@ -229,6 +237,7 @@ async def test_cog_unload_cancels_auto_queue(cog):
     cog.update_news.cancel = MagicMock()
     cog.update_current_song_embed.cancel = MagicMock()
     cog.auto_queue_trending.cancel = MagicMock()
+    cog.refresh_activity.cancel = MagicMock()
     cog.wiki_background_ingest.cancel = MagicMock()
     cog.wiki_daily_lint.cancel = MagicMock()
     cog.wiki_daily_export.cancel = MagicMock()
@@ -264,6 +273,7 @@ async def test_cog_load_starts_wiki_tasks(cog):
     cog.update_news.start = MagicMock()
     cog.update_current_song_embed.start = MagicMock()
     cog.auto_queue_trending.start = MagicMock()
+    cog.refresh_activity.start = MagicMock()
     cog.wiki_background_ingest.start = MagicMock()
     cog.wiki_daily_lint.start = MagicMock()
     cog.wiki_daily_export.start = MagicMock()
@@ -290,6 +300,7 @@ async def test_cog_unload_cancels_wiki_tasks(cog):
     cog.update_news.cancel = MagicMock()
     cog.update_current_song_embed.cancel = MagicMock()
     cog.auto_queue_trending.cancel = MagicMock()
+    cog.refresh_activity.cancel = MagicMock()
     cog.wiki_background_ingest.cancel = MagicMock()
     cog.wiki_daily_lint.cancel = MagicMock()
     cog.wiki_daily_export.cancel = MagicMock()
@@ -3368,5 +3379,174 @@ async def test_build_top_requested_embed_cached_second_call(cog):
     third = await cog._build_top_requested_embed()
     assert third is not None
     assert third.description == first.description or "Popular Song" in third.description
+
+
+# --- Adaptive Request Throttle & Activity Meter Tests ---
+
+
+def test_compute_activity_tier_boundaries():
+    """Verify idle / normal / busy tier boundaries."""
+    tier = RadioCog._compute_activity_tier
+    # idle: empty queue and <= 2 players
+    assert tier(0, 0) == "idle"
+    assert tier(2, 0) == "idle"
+    # normal: queue <= 2 and players <= 4 (when not idle)
+    assert tier(3, 0) == "normal"
+    assert tier(4, 0) == "normal"
+    assert tier(0, 1) == "normal"
+    assert tier(2, 2) == "normal"
+    assert tier(4, 2) == "normal"
+    # busy: queue >= 3 or players >= 5 or unknown queue
+    assert tier(5, 0) == "busy"
+    assert tier(0, 3) == "busy"
+    assert tier(1, None) == "busy"
+
+
+def test_adaptive_throttle_busy_tier_rejects_fourth_in_5min(cog):
+    """Busy tier enforces existing 3 per 5 min and 5 per 10 min limits."""
+    from datetime import datetime
+
+    now = datetime.now(cog.local_tz)
+    cog._activity = {"players": 6, "queue_len": 3, "tier": "busy", "ts": 1.0}
+
+    # 3 requests in the last 5 min -> 4th is rejected
+    cog.user_requests["Alice"] = [
+        now - timedelta(minutes=1),
+        now - timedelta(minutes=2),
+        now - timedelta(minutes=3),
+    ]
+    with pytest.raises(Exception, match="3 songs per 5 minutes"):
+        cog._validate_song_request("valid song", "Alice")
+
+    # 5 requests spread across 10 min (only 2 in last 5 min) -> 6th is rejected
+    cog.user_requests["Alice"] = [
+        now - timedelta(minutes=1),
+        now - timedelta(minutes=2),
+        now - timedelta(minutes=6),
+        now - timedelta(minutes=7),
+        now - timedelta(minutes=8),
+    ]
+    with pytest.raises(Exception, match="5 songs per 10 minutes"):
+        cog._validate_song_request("valid song", "Alice")
+
+
+def test_adaptive_throttle_normal_tier_allows_six_rejects_seventh(cog):
+    """Normal tier allows 6 requests in 10 min (no 5-min limit) and rejects the 7th."""
+    from datetime import datetime
+
+    now = datetime.now(cog.local_tz)
+    cog._activity = {"players": 3, "queue_len": 1, "tier": "normal", "ts": 1.0}
+
+    # 5 prior requests within 5 minutes -> 6th succeeds
+    cog.user_requests["Bob"] = [now - timedelta(seconds=30 * i) for i in range(1, 6)]
+    cog._validate_song_request("sixth song", "Bob")
+
+    # 6 prior requests within 10 minutes -> 7th is rejected
+    cog.user_requests["Bob"] = [now - timedelta(seconds=30 * i) for i in range(1, 7)]
+    with pytest.raises(Exception, match="6 songs per 10 minutes"):
+        cog._validate_song_request("seventh song", "Bob")
+
+
+def test_adaptive_throttle_idle_tier_unlimited_per_player(cog, monkeypatch):
+    """Idle tier has no per-player limit; disabling idle falls back to normal."""
+    from datetime import datetime
+    from amc_peripheral.radio import radio_cog
+
+    now = datetime.now(cog.local_tz)
+    cog._activity = {"players": 1, "queue_len": 0, "tier": "idle", "ts": 1.0}
+    cog.user_requests["Carol"] = [now - timedelta(seconds=10 * i) for i in range(1, 10)]
+
+    # 9 rapid prior requests still pass in idle tier
+    cog._validate_song_request("tenth song", "Carol")
+
+    # When SONG_THROTTLE_IDLE_ENABLED is False, idle falls back to normal (6 / 10 min)
+    monkeypatch.setattr(radio_cog, "SONG_THROTTLE_IDLE_ENABLED", False)
+    with pytest.raises(Exception, match="6 songs per 10 minutes"):
+        cog._validate_song_request("blocked when idle disabled", "Carol")
+
+
+@pytest.mark.parametrize("tier", ["idle", "normal", "busy"])
+def test_adaptive_throttle_global_cap_rejects_every_tier(cog, tier):
+    """Global queue hard cap rejects requests in every tier."""
+    from amc_peripheral.radio import radio_cog
+
+    cog._activity = {
+        "players": 1,
+        "queue_len": radio_cog.SONG_QUEUE_HARD_CAP,
+        "tier": tier,
+        "ts": 1.0,
+    }
+    with pytest.raises(Exception, match="radio queue is busy"):
+        cog._validate_song_request("capped song", "Dave")
+
+
+def test_adaptive_throttle_no_snapshot_fails_closed_as_busy(cog):
+    """Missing or None activity snapshot falls back to busy limits."""
+    from datetime import datetime
+
+    now = datetime.now(cog.local_tz)
+    cog.user_requests["Eve"] = [
+        now - timedelta(minutes=1),
+        now - timedelta(minutes=2),
+        now - timedelta(minutes=3),
+    ]
+
+    # Default None snapshot
+    assert cog._activity is None
+    with pytest.raises(Exception, match="3 songs per 5 minutes"):
+        cog._validate_song_request("song", "Eve")
+
+    # Attribute absent altogether (e.g. partial test double)
+    del cog._activity
+    with pytest.raises(Exception, match="3 songs per 5 minutes"):
+        cog._validate_song_request("song", "Eve")
+
+
+@pytest.mark.asyncio
+async def test_refresh_activity_updates_snapshot_and_preserves_on_failure(
+    cog, monkeypatch
+):
+    """refresh_activity updates _activity on success and preserves prior snapshot on errors."""
+    from amc_peripheral.radio import radio_cog
+
+    monkeypatch.setattr(
+        radio_cog,
+        "game_api_request",
+        AsyncMock(return_value={"data": {"num_players": 2}}),
+    )
+    cog.lq.get_queue_length = AsyncMock(return_value=0)
+
+    await cog.refresh_activity()
+    assert cog._activity is not None
+    assert cog._activity["players"] == 2
+    assert cog._activity["queue_len"] == 0
+    assert cog._activity["tier"] == "idle"
+    assert isinstance(cog._activity["ts"], float)
+    prior_snapshot = dict(cog._activity)
+
+    # Failure in game_api_request leaves prior snapshot intact and does not raise
+    monkeypatch.setattr(
+        radio_cog,
+        "game_api_request",
+        AsyncMock(side_effect=RuntimeError("game api down")),
+    )
+    await cog.refresh_activity()
+    assert cog._activity == prior_snapshot
+
+    # Failure in get_queue_length (returns None) leaves prior snapshot intact
+    monkeypatch.setattr(
+        radio_cog,
+        "game_api_request",
+        AsyncMock(return_value={"data": {"num_players": 10}}),
+    )
+    cog.lq.get_queue_length = AsyncMock(return_value=None)
+    await cog.refresh_activity()
+    assert cog._activity == prior_snapshot
+
+    # Exception in get_queue_length leaves prior snapshot intact and does not raise
+    cog.lq.get_queue_length = AsyncMock(side_effect=RuntimeError("liquidsoap down"))
+    await cog.refresh_activity()
+    assert cog._activity == prior_snapshot
+
 
 
