@@ -56,6 +56,12 @@ from amc_peripheral.settings import (
     LASTFM_API_KEY,
     KNOWLEDGE_FORUM_CHANNEL_ID,
     BACKEND_API_URL,
+    SONG_THROTTLE_IDLE_ENABLED,
+    SONG_THROTTLE_NORMAL_MAX_PER_10MIN,
+    SONG_THROTTLE_BUSY_MAX_PER_5MIN,
+    SONG_THROTTLE_BUSY_MAX_PER_10MIN,
+    SONG_QUEUE_HARD_CAP,
+    SONG_ACTIVITY_REFRESH_SECONDS,
 )
 from amc_peripheral.db import RadioDB
 from amc_peripheral.utils.text_utils import split_markdown, strip_emoji
@@ -808,6 +814,7 @@ class RadioCog(commands.Cog):
         # State
         self.embed_message_id = None
         self.user_requests = {}
+        self._activity: dict | None = None
         self.recent_song_queue = deque(maxlen=10)
         # Intro cadence state: how many songs queued since the last spoken
         # intro, and who queued the previous one.
@@ -858,6 +865,7 @@ class RadioCog(commands.Cog):
         self.update_news.start()
         self.update_current_song_embed.start()
         self.auto_queue_trending.start()
+        self.refresh_activity.start()
 
         # One-time seed of the airtime log from queued-track history so the
         # Top 10 Played panel is not empty on first deploy. Must run on this
@@ -971,6 +979,7 @@ class RadioCog(commands.Cog):
         self.update_news.cancel()
         self.update_current_song_embed.cancel()
         self.auto_queue_trending.cancel()
+        self.refresh_activity.cancel()
         self.wiki_background_ingest.cancel()
         self.wiki_daily_lint.cancel()
         self.wiki_daily_export.cancel()
@@ -3846,6 +3855,24 @@ Script:
             raise Exception("No, just no")
 
         if not bypass_throttling:
+            snapshot = getattr(self, "_activity", None)
+            if isinstance(snapshot, dict):
+                queue_len = snapshot.get("queue_len")
+                tier = snapshot.get("tier")
+                if tier not in ("idle", "normal", "busy"):
+                    tier = "busy"
+            else:
+                queue_len = None
+                tier = "busy"
+
+            if queue_len is not None and queue_len >= SONG_QUEUE_HARD_CAP:
+                raise Exception(
+                    "The radio queue is busy right now — try again in a few minutes."
+                )
+
+            if tier == "idle" and not SONG_THROTTLE_IDLE_ENABLED:
+                tier = "normal"
+
             now = datetime.now(self.local_tz)
             ten_minutes_ago = now - timedelta(minutes=10)
             self.user_requests.setdefault(requester, [])
@@ -3853,19 +3880,33 @@ Script:
                 t for t in self.user_requests[requester] if t > ten_minutes_ago
             ]
 
+            if tier == "idle":
+                return
+
+            requests_last_10_min = len(self.user_requests[requester])
+
+            if tier == "normal":
+                if requests_last_10_min >= SONG_THROTTLE_NORMAL_MAX_PER_10MIN:
+                    raise Exception(
+                        f"You have queued too many songs. Please wait a moment. "
+                        f"(Limit: {SONG_THROTTLE_NORMAL_MAX_PER_10MIN} songs per 10 minutes)"
+                    )
+                return
+
             five_minutes_ago = now - timedelta(minutes=5)
             requests_last_5_min = sum(
                 1 for t in self.user_requests[requester] if t > five_minutes_ago
             )
-            requests_last_10_min = len(self.user_requests[requester])
 
-            if requests_last_5_min >= 3:
+            if requests_last_5_min >= SONG_THROTTLE_BUSY_MAX_PER_5MIN:
                 raise Exception(
-                    "You have queued too many songs. Please wait a moment. (Limit: 3 songs per 5 minutes)"
+                    f"You have queued too many songs. Please wait a moment. "
+                    f"(Limit: {SONG_THROTTLE_BUSY_MAX_PER_5MIN} songs per 5 minutes)"
                 )
-            if requests_last_10_min >= 5:
+            if requests_last_10_min >= SONG_THROTTLE_BUSY_MAX_PER_10MIN:
                 raise Exception(
-                    "You have queued too many songs. Please wait a moment. (Limit: 5 songs per 10 minutes)"
+                    f"You have queued too many songs. Please wait a moment. "
+                    f"(Limit: {SONG_THROTTLE_BUSY_MAX_PER_10MIN} songs per 10 minutes)"
                 )
 
     INTRO_EVERY_N_SONGS = 3
@@ -5342,6 +5383,60 @@ Script:
 
     @auto_queue_trending.before_loop
     async def before_auto_queue_trending(self):
+        await self.bot.wait_until_ready()
+
+    @staticmethod
+    def _compute_activity_tier(players: int, queue_len: int | None) -> str:
+        """Classify server radio activity into idle / normal / busy."""
+        if queue_len is None:
+            return "busy"
+        if queue_len == 0 and players <= 2:
+            return "idle"
+        if queue_len <= 2 and players <= 4:
+            return "normal"
+        return "busy"
+
+    @tasks.loop(seconds=SONG_ACTIVITY_REFRESH_SECONDS)
+    async def refresh_activity(self):
+        """Refresh the cached server activity snapshot for adaptive throttling."""
+        try:
+            player_resp = await game_api_request(
+                self.bot.http_session, "/player/count"
+            )
+            num_players = (
+                (player_resp.get("data") or {}).get("num_players")
+                if isinstance(player_resp, dict)
+                else None
+            )
+            if num_players is None:
+                log.warning(
+                    "Activity refresh: missing num_players in /player/count response"
+                )
+                return
+            players = int(num_players)
+
+            queue_len = await self.lq.get_queue_length(
+                self.bot.http_session, "song_requests"
+            )
+            if queue_len is None:
+                log.warning("Activity refresh: get_queue_length returned None")
+                return
+            queue_len = int(queue_len)
+
+            tier = self._compute_activity_tier(players, queue_len)
+            self._activity = {
+                "players": players,
+                "queue_len": queue_len,
+                "tier": tier,
+                "ts": time.time(),
+            }
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning(f"Activity refresh failed, keeping previous snapshot: {e}")
+
+    @refresh_activity.before_loop
+    async def before_refresh_activity(self):
         await self.bot.wait_until_ready()
 
     async def _update_news_logic(self):
