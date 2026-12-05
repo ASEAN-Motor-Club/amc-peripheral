@@ -62,6 +62,14 @@ from amc_peripheral.settings import (
     SONG_THROTTLE_BUSY_MAX_PER_10MIN,
     SONG_QUEUE_HARD_CAP,
     SONG_ACTIVITY_REFRESH_SECONDS,
+    SONG_OFFERS_ENABLED,
+    OFFER_INTERVAL_MIN,
+    OFFER_MAX_PER_HOUR,
+    OFFER_COOLDOWN_HOURS,
+    OFFER_TTL_MINUTES,
+    FREQUENT_MIN_REQUESTS,
+    FREQUENT_WINDOW_DAYS,
+    FREQUENT_RECENT_HOURS,
 )
 from amc_peripheral.db import RadioDB
 from amc_peripheral.utils.text_utils import split_markdown, strip_emoji
@@ -815,6 +823,8 @@ class RadioCog(commands.Cog):
         self.embed_message_id = None
         self.user_requests = {}
         self._activity: dict | None = None
+        self._habits_cache: list[dict] = []
+        self._habits_cached_at: float = 0.0
         self.recent_song_queue = deque(maxlen=10)
         # Intro cadence state: how many songs queued since the last spoken
         # intro, and who queued the previous one.
@@ -866,6 +876,7 @@ class RadioCog(commands.Cog):
         self.update_current_song_embed.start()
         self.auto_queue_trending.start()
         self.refresh_activity.start()
+        self.proactive_song_offers.start()
 
         # One-time seed of the airtime log from queued-track history so the
         # Top 10 Played panel is not empty on first deploy. Must run on this
@@ -980,6 +991,7 @@ class RadioCog(commands.Cog):
         self.update_current_song_embed.cancel()
         self.auto_queue_trending.cancel()
         self.refresh_activity.cancel()
+        self.proactive_song_offers.cancel()
         self.wiki_background_ingest.cancel()
         self.wiki_daily_lint.cancel()
         self.wiki_daily_export.cancel()
@@ -5439,6 +5451,369 @@ Script:
     async def before_refresh_activity(self):
         await self.bot.wait_until_ready()
 
+    # --- Proactive Song Offers ---
+
+    OFFER_AFFIRMATIVE_REPLIES = frozenset(
+        {"yes", "yeah", "yep", "sure", "ok", "okay", "please", "go ahead"}
+    )
+    OFFER_DECLINE_REPLIES = frozenset(
+        {"no", "nah", "nope", "nevermind", "never mind", "pass"}
+    )
+
+    @staticmethod
+    def _normalize_song_title(title: str) -> str:
+        """Normalize a song title for case-insensitive cooldown/dedup comparison."""
+        return " ".join((title or "").strip().lower().split())
+
+    def _get_excluded_offer_titles(self) -> set[str]:
+        """Collect normalized titles currently ineligible for proactive offers."""
+        excluded: set[str] = set()
+        for title in self.recent_song_queue:
+            norm = self._normalize_song_title(str(title))
+            if norm:
+                excluded.add(norm)
+        for title in self.db.get_recent_played_titles(hours=6):
+            norm = self._normalize_song_title(title)
+            if norm:
+                excluded.add(norm)
+        for row in self.db.get_recent_auto_queued(hours=24):
+            norm = self._normalize_song_title(row.get("song_title", ""))
+            if norm:
+                excluded.add(norm)
+        return excluded
+
+    def _get_requester_habits(self, max_age_seconds: int = 600) -> list[dict]:
+        """Return cached requester habit profiles (refreshed every 10 minutes)."""
+        now_mono = time.monotonic()
+        if (
+            self._habits_cached_at > 0.0
+            and (now_mono - self._habits_cached_at) < max_age_seconds
+        ):
+            return self._habits_cache
+        self._habits_cache = self.db.get_requester_habits(
+            days=30, window_days=FREQUENT_WINDOW_DAYS
+        )
+        self._habits_cached_at = now_mono
+        return self._habits_cache
+
+    def _filter_offer_candidates(
+        self,
+        online_players: list[str],
+        habits: list[dict],
+        now: datetime | None = None,
+    ) -> list[dict]:
+        """Filter habit profiles to eligible online frequent requesters."""
+        ref_now = now or datetime.now(timezone.utc)
+        online_map = {
+            p.strip().lower(): p.strip()
+            for p in online_players
+            if isinstance(p, str) and p.strip()
+        }
+        if not online_map:
+            return []
+        banned = {b.strip().lower() for b in self.banned_requesters if b}
+        recent_cutoff = (ref_now - timedelta(hours=FREQUENT_RECENT_HOURS)).isoformat()
+
+        candidates: list[dict] = []
+        for habit in habits:
+            req_name = (habit.get("requester_name") or "").strip()
+            if not req_name:
+                continue
+            key = req_name.lower()
+            if key not in online_map or key in banned:
+                continue
+            count_window = int(habit.get("count_window") or 0)
+            if count_window < FREQUENT_MIN_REQUESTS:
+                continue
+            last_req = habit.get("last_requested_at") or ""
+            if not last_req or last_req < recent_cutoff:
+                continue
+            canonical_name = online_map[key]
+            if self.db.has_recent_offer_for_player(
+                canonical_name, hours=OFFER_COOLDOWN_HOURS, now=ref_now
+            ):
+                continue
+            if self.db.get_pending_offer(canonical_name, now=ref_now) is not None:
+                continue
+            candidate = dict(habit)
+            candidate["online_name"] = canonical_name
+            candidate["weight"] = max(1, count_window)
+            candidates.append(candidate)
+        return candidates
+
+    async def _fetch_similar_track(
+        self, seed_title: str, excluded_titles: set[str]
+    ) -> str | None:
+        """Fetch one cooldown-filtered similar track from Last.fm, or None."""
+        if not LASTFM_API_KEY or not seed_title:
+            return None
+
+        url = "https://ws.audioscrobbler.com/2.0/"
+        artist = ""
+        track = seed_title.strip()
+        if " - " in track:
+            artist, track = [part.strip() for part in track.split(" - ", 1)]
+
+        try:
+            if not artist:
+                search_params = {
+                    "method": "track.search",
+                    "track": track,
+                    "api_key": LASTFM_API_KEY,
+                    "format": "json",
+                    "limit": 1,
+                }
+                async with self.bot.http_session.get(url, params=search_params) as resp:
+                    search_data = await resp.json()
+                matches = (
+                    (search_data.get("results") or {})
+                    .get("trackmatches", {})
+                    .get("track", [])
+                )
+                if isinstance(matches, dict):
+                    matches = [matches]
+                if matches:
+                    artist = (matches[0].get("artist") or "").strip()
+                    track = (matches[0].get("name") or track).strip()
+
+            if not artist or not track:
+                return None
+
+            sim_params = {
+                "method": "track.getSimilar",
+                "artist": artist,
+                "track": track,
+                "autocorrect": 1,
+                "api_key": LASTFM_API_KEY,
+                "format": "json",
+                "limit": 20,
+            }
+            async with self.bot.http_session.get(url, params=sim_params) as resp:
+                sim_data = await resp.json()
+            raw_tracks = (sim_data.get("similartracks") or {}).get("track", [])
+            if isinstance(raw_tracks, dict):
+                raw_tracks = [raw_tracks]
+
+            candidates: list[str] = []
+            for item in raw_tracks:
+                item_artist = item.get("artist")
+                if isinstance(item_artist, dict):
+                    item_artist = item_artist.get("name", "")
+                item_name = item.get("name", "")
+                if not item_artist or not item_name:
+                    continue
+                formatted = f"{str(item_artist).strip()} - {str(item_name).strip()}"
+                if self._normalize_song_title(formatted) not in excluded_titles:
+                    candidates.append(formatted)
+
+            if not candidates:
+                # Fallback: artist.getSimilar -> artist.getTopTracks
+                art_params = {
+                    "method": "artist.getSimilar",
+                    "artist": artist,
+                    "api_key": LASTFM_API_KEY,
+                    "format": "json",
+                    "limit": 5,
+                }
+                async with self.bot.http_session.get(url, params=art_params) as resp:
+                    art_data = await resp.json()
+                sim_artists = (art_data.get("similarartists") or {}).get("artist", [])
+                if isinstance(sim_artists, dict):
+                    sim_artists = [sim_artists]
+                for sim_art in sim_artists:
+                    sim_art_name = (sim_art.get("name") or "").strip()
+                    if not sim_art_name:
+                        continue
+                    top_params = {
+                        "method": "artist.getTopTracks",
+                        "artist": sim_art_name,
+                        "api_key": LASTFM_API_KEY,
+                        "format": "json",
+                        "limit": 10,
+                    }
+                    async with self.bot.http_session.get(
+                        url, params=top_params
+                    ) as resp:
+                        top_data = await resp.json()
+                    top_tracks = (top_data.get("toptracks") or {}).get("track", [])
+                    if isinstance(top_tracks, dict):
+                        top_tracks = [top_tracks]
+                    for item in top_tracks:
+                        item_name = (item.get("name") or "").strip()
+                        if not item_name:
+                            continue
+                        formatted = f"{sim_art_name} - {item_name}"
+                        if self._normalize_song_title(formatted) not in excluded_titles:
+                            candidates.append(formatted)
+                    if candidates:
+                        break
+
+            if not candidates:
+                return None
+            return random.choice(candidates)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning(f"Last.fm similar-track lookup failed for '{seed_title}': {e}")
+            return None
+
+    @staticmethod
+    def _format_offer_message(player_name: str, songs: list[str]) -> str:
+        """Build a single-sentence in-game offer naming the player and songs."""
+        if len(songs) >= 2:
+            return (
+                f"{player_name} — you've been on a roll. "
+                f"Want me to queue {songs[0]}, or something new like {songs[1]}?"
+            )
+        return (
+            f"{player_name} — you've been on a roll. "
+            f"Want me to queue {songs[0]}?"
+        )
+
+    def _try_handle_offer_reply(self, player_name: str, reply_text: str) -> bool:
+        """Check whether an in-game @annie message accepts or declines a pending offer.
+
+        Returns True if the message was consumed as an offer reply, False to
+        let it fall through to the normal LLM handler.
+        """
+        offer = self.db.get_pending_offer(player_name)
+        if offer is None:
+            return False
+
+        cleaned = re.sub(r"[.!?,]+$", "", (reply_text or "").strip().lower()).strip()
+        if cleaned in self.OFFER_AFFIRMATIVE_REPLIES:
+            # Mark accepted synchronously before scheduling so a rapid second
+            # 'yes' cannot double-queue the same offer.
+            self.db.set_offer_status(offer["id"], "accepted")
+            self.bot.loop.create_task(self._accept_pending_offer(player_name, offer))
+            return True
+
+        if cleaned in self.OFFER_DECLINE_REPLIES:
+            self.db.set_offer_status(offer["id"], "declined")
+            return True
+
+        return False
+
+    async def _accept_pending_offer(self, player_name: str, offer: dict) -> None:
+        """Queue each song in an accepted offer through the normal request_song path."""
+        songs = offer.get("songs") or []
+        queued: list[str] = []
+        failed: list[str] = []
+
+        for song in songs:
+            try:
+                title, _ = await self.request_song(
+                    song,
+                    requester=player_name,
+                    discord_id=None,
+                    bypass_throttling=False,
+                )
+                queued.append(str(title))
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                log.warning(
+                    f"Proactive offer song '{song}' for {player_name} failed to queue: {e}"
+                )
+                failed.append(f"{song} ({e})")
+
+        if not queued:
+            self.db.set_offer_status(offer["id"], "failed")
+            await announce_in_game(
+                self.bot.http_session,
+                f"Sorry {player_name}, I couldn't queue that offer right now.",
+            )
+            return
+
+        if failed:
+            await announce_in_game(
+                self.bot.http_session,
+                f"Queued {', '.join(queued)} for {player_name} (couldn't queue {len(failed)} track).",
+            )
+        else:
+            await announce_in_game(
+                self.bot.http_session,
+                f"Queued {', '.join(queued)} for {player_name}!",
+            )
+
+    @tasks.loop(minutes=OFFER_INTERVAL_MIN)
+    async def proactive_song_offers(self):
+        """Periodically offer 1-2 songs to one weighted-random online frequent requester."""
+        if not SONG_OFFERS_ENABLED:
+            return
+        try:
+            # Hard gate: only offer when the request queue is strictly empty.
+            queue_len = await self.lq.get_queue_length(
+                self.bot.http_session, "song_requests"
+            )
+            if queue_len is None or queue_len != 0:
+                return
+
+            # Global hourly rate limit.
+            if self.db.count_offers_since(hours=1) >= OFFER_MAX_PER_HOUR:
+                return
+
+            player_resp = await game_api_request(
+                self.bot.http_session, "/player/list"
+            )
+            if not isinstance(player_resp, dict):
+                return
+            online_players = [
+                p.get("name", "")
+                for p in (player_resp.get("data") or {}).values()
+                if isinstance(p, dict) and p.get("name")
+            ]
+            if not online_players:
+                return
+
+            habits = self._get_requester_habits()
+            candidates = self._filter_offer_candidates(online_players, habits)
+            if not candidates:
+                return
+
+            picked = random.choices(
+                candidates, weights=[c["weight"] for c in candidates], k=1
+            )[0]
+
+            excluded = self._get_excluded_offer_titles()
+            eligible_history = [
+                t["song_title"]
+                for t in picked.get("top_titles", [])
+                if t.get("song_title")
+                and self._normalize_song_title(t["song_title"]) not in excluded
+            ]
+            if not eligible_history:
+                return
+
+            history_song = random.choice(eligible_history)
+            excluded.add(self._normalize_song_title(history_song))
+
+            songs = [history_song]
+            if random.choice([True, False]):
+                similar = await self._fetch_similar_track(history_song, excluded)
+                if (
+                    similar
+                    and self._normalize_song_title(similar) not in excluded
+                ):
+                    songs.append(similar)
+
+            self.db.add_pending_offer(
+                picked["online_name"], songs, ttl_minutes=OFFER_TTL_MINUTES
+            )
+            msg = self._format_offer_message(picked["online_name"], songs)
+            await announce_in_game(self.bot.http_session, msg)
+            log.info(
+                f"Sent proactive song offer to {picked['online_name']}: {songs}"
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning(f"Proactive song offer cycle failed: {e}")
+
+    @proactive_song_offers.before_loop
+    async def before_proactive_song_offers(self):
+        await self.bot.wait_until_ready()
+
     async def _update_news_logic(self):
         channel = self.bot.get_channel(DYNAMIC_NEWS_CHANNEL)
         if not channel:
@@ -6405,7 +6780,10 @@ Script:
             ):
                 name = annie_match.group("name")
                 question = annie_match.group("question")
-                if name not in self.banned_requesters:
+                banned_lower = {b.strip().lower() for b in self.banned_requesters if b}
+                if name.strip().lower() not in banned_lower:
+                    if self._try_handle_offer_reply(name, question):
+                        return
                     # Deterministic sender id from the SSE chat stream;
                     # None → reply without memory (never name-derived).
                     sender_id = self._resolve_chat_sender(name, question)
