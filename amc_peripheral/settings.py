@@ -128,6 +128,24 @@ SONG_INTROS_PATH = os.environ.get(
 RADIO_DB_PATH = os.environ.get("RADIO_DB_PATH", os.path.join(RADIO_PATH, "radio.db"))
 YT_DLP_NODE_PATH = os.environ.get("YT_DLP_NODE_PATH", "node")
 
+# Radio Adaptive Request Throttle
+SONG_THROTTLE_IDLE_ENABLED = os.environ.get(
+    "SONG_THROTTLE_IDLE_ENABLED", "true"
+).strip().lower() not in ("0", "false", "no", "off")
+SONG_THROTTLE_NORMAL_MAX_PER_10MIN = int(
+    os.environ.get("SONG_THROTTLE_NORMAL_MAX_PER_10MIN", "6")
+)
+SONG_THROTTLE_BUSY_MAX_PER_5MIN = int(
+    os.environ.get("SONG_THROTTLE_BUSY_MAX_PER_5MIN", "3")
+)
+SONG_THROTTLE_BUSY_MAX_PER_10MIN = int(
+    os.environ.get("SONG_THROTTLE_BUSY_MAX_PER_10MIN", "5")
+)
+SONG_QUEUE_HARD_CAP = int(os.environ.get("SONG_QUEUE_HARD_CAP", "8"))
+SONG_ACTIVITY_REFRESH_SECONDS = int(
+    os.environ.get("SONG_ACTIVITY_REFRESH_SECONDS", "60")
+)
+
 # Game Database
 GAME_DB_PATH = os.environ.get("GAME_DB_PATH", "/var/lib/motortown/gamedata.db")
 
