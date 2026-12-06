@@ -1,0 +1,242 @@
+"""Tests for the radio internal bridge API and existing Discord Activity endpoints."""
+
+from __future__ import annotations
+
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import aiohttp
+import pytest
+from aiohttp.test_utils import TestClient, TestServer
+
+from amc_peripheral.db import RadioDB
+from amc_peripheral.radio import api as radio_api
+
+
+def _make_cog(db: RadioDB) -> MagicMock:
+    cog = MagicMock()
+    cog.db = db
+    cog.request_song = AsyncMock(return_value=("Initial D - Deja Vu", 210))
+    cog._pick_trending_song = AsyncMock(return_value="Nightcall - Kavinsky")
+    cog.lq = MagicMock()
+    cog.lq.skip_current_track = AsyncMock(return_value=True)
+    return cog
+
+
+@pytest.fixture
+def radio_db(tmp_path):
+    return RadioDB(str(tmp_path / "radio.db"))
+
+
+@pytest.fixture
+async def api_client(radio_db, monkeypatch):
+    monkeypatch.setattr(radio_api.settings, "RADIO_INTERNAL_TOKEN", "secret-bridge-token")
+    cog = _make_cog(radio_db)
+    async with aiohttp.ClientSession() as http_session:
+        app = radio_api.create_api_app(cog, http_session)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            yield client, cog, radio_db
+        finally:
+            await client.close()
+
+
+@pytest.mark.asyncio
+async def test_internal_endpoints_fail_closed_when_token_unconfigured(
+    api_client, monkeypatch
+):
+    client, _cog, _db = api_client
+    monkeypatch.setattr(radio_api.settings, "RADIO_INTERNAL_TOKEN", "")
+
+    for method, path in [
+        ("GET", "/api/internal/status"),
+        ("POST", "/api/internal/queue"),
+        ("POST", "/api/internal/like"),
+        ("POST", "/api/internal/dislike"),
+        ("POST", "/api/internal/skip"),
+        ("POST", "/api/internal/queue-trending"),
+    ]:
+        resp = await client.request(
+            method,
+            path,
+            headers={"X-Internal-Token": ""},
+            json={} if method == "POST" else None,
+        )
+        assert resp.status == 503
+        body = await resp.json()
+        assert body == {"error": "internal_auth_unconfigured"}
+
+
+@pytest.mark.asyncio
+async def test_internal_endpoints_reject_missing_or_wrong_token(api_client):
+    client, _cog, _db = api_client
+
+    for headers in [{}, {"X-Internal-Token": "wrong-token"}]:
+        resp = await client.get("/api/internal/status", headers=headers)
+        assert resp.status == 401
+        assert await resp.json() == {"error": "unauthorized"}
+
+        resp_q = await client.post(
+            "/api/internal/queue",
+            headers=headers,
+            json={"query": "deja vu"},
+        )
+        assert resp_q.status == 401
+
+
+@pytest.mark.asyncio
+async def test_internal_status_happy_path_and_idle(api_client):
+    client, _cog, db = api_client
+    db.add_request("111", "Eurobeat Mix", "https://youtu.be/abc", "Alice")
+    db.add_like("111", "Deja Vu")
+    db.add_like("222", "Deja Vu")
+
+    headers = {"X-Internal-Token": "secret-bridge-token"}
+    with (
+        patch.object(
+            radio_api,
+            "get_current_song_metadata",
+            AsyncMock(
+                return_value={
+                    "filename": "/var/lib/radio/requests/Alice-Deja Vu.mp3"
+                }
+            ),
+        ),
+        patch.object(radio_api, "get_listener_count", AsyncMock(return_value=7)),
+    ):
+        resp = await client.get("/api/internal/status", headers=headers)
+        assert resp.status == 200
+        data = await resp.json()
+
+    assert data["listeners"] == 7
+    assert data["now_playing"] == {
+        "playing": True,
+        "song_title": "Deja Vu",
+        "folder": "requests",
+        "requester": "Alice",
+        "like_count": 2,
+    }
+    assert len(data["recent_requests"]) == 1
+    assert data["recent_requests"][0]["song_title"] == "Eurobeat Mix"
+    assert data["recent_requests"][0]["requester_name"] == "Alice"
+    assert len(data["top_liked"]) == 1
+    assert data["top_liked"][0]["song_title"] == "Deja Vu"
+    assert data["top_liked"][0]["like_count"] == 2
+
+    # When nothing is playing
+    with (
+        patch.object(radio_api, "get_current_song_metadata", AsyncMock(return_value=None)),
+        patch.object(radio_api, "get_listener_count", AsyncMock(return_value=0)),
+    ):
+        resp_idle = await client.get("/api/internal/status", headers=headers)
+        assert resp_idle.status == 200
+        idle_data = await resp_idle.json()
+
+    assert idle_data["now_playing"] == {
+        "playing": False,
+        "song_title": None,
+        "folder": None,
+        "requester": None,
+        "like_count": 0,
+    }
+    assert idle_data["listeners"] == 0
+
+
+@pytest.mark.asyncio
+async def test_internal_queue_happy_path_and_validation(api_client):
+    client, cog, _db = api_client
+    headers = {"X-Internal-Token": "secret-bridge-token"}
+
+    resp = await client.post(
+        "/api/internal/queue",
+        headers=headers,
+        json={
+            "query": "initial d deja vu",
+            "requester": "Takumi",
+            "discord_id": "999888777",
+            "bypass_throttling": True,
+        },
+    )
+    assert resp.status == 200
+    assert await resp.json() == {"ok": True, "title": "Initial D - Deja Vu"}
+    cog.request_song.assert_awaited_once_with(
+        "initial d deja vu",
+        requester="Takumi",
+        discord_id="999888777",
+        bypass_throttling=True,
+    )
+
+    # Empty query -> 400
+    bad_resp = await client.post(
+        "/api/internal/queue",
+        headers=headers,
+        json={"query": "   ", "requester": "Takumi"},
+    )
+    assert bad_resp.status == 400
+
+    # Upstream throttle/ban error -> 400 with error message
+    cog.request_song = AsyncMock(side_effect=Exception("No, just no"))
+    rej_resp = await client.post(
+        "/api/internal/queue",
+        headers=headers,
+        json={"query": "never gonna give you up", "requester": "Takumi"},
+    )
+    assert rej_resp.status == 400
+    assert await rej_resp.json() == {"error": "No, just no"}
+
+
+@pytest.mark.asyncio
+async def test_internal_like_dislike_skip_and_trending(api_client):
+    client, cog, db = api_client
+    headers = {"X-Internal-Token": "secret-bridge-token"}
+
+    with patch.object(
+        radio_api,
+        "get_current_song_metadata",
+        AsyncMock(return_value={"filename": "/var/lib/radio/requests/Bob-Nightcall.mp3"}),
+    ):
+        like_resp = await client.post(
+            "/api/internal/like",
+            headers=headers,
+            json={"discord_id": "555"},
+        )
+        assert like_resp.status == 200
+        like_data = await like_resp.json()
+        assert like_data == {"ok": True, "song_title": "Nightcall", "like_count": 1}
+        assert db.get_song_like_count("Nightcall") == 1
+
+        dislike_resp = await client.post(
+            "/api/internal/dislike",
+            headers=headers,
+            json={"discord_id": "555"},
+        )
+        assert dislike_resp.status == 200
+        dislike_data = await dislike_resp.json()
+        assert dislike_data == {"ok": True, "song_title": "Nightcall", "like_count": 0}
+        assert db.get_song_like_count("Nightcall") == 0
+
+    # Missing discord_id -> 400
+    bad_vote = await client.post(
+        "/api/internal/like",
+        headers=headers,
+        json={},
+    )
+    assert bad_vote.status == 400
+
+    # Skip & queue-trending
+    skip_resp = await client.post("/api/internal/skip", headers=headers)
+    assert skip_resp.status == 200
+    assert await skip_resp.json() == {"ok": True}
+    cog.lq.skip_current_track.assert_awaited_once()
+
+    trend_resp = await client.post("/api/internal/queue-trending", headers=headers)
+    assert trend_resp.status == 200
+    assert await trend_resp.json() == {"ok": True, "title": "Initial D - Deja Vu"}
+
+
+@pytest.mark.asyncio
+async def test_existing_discord_activity_routes_remain_untouched(api_client):
+    client, _cog, _db = api_client
+    resp = await client.get("/api/now-playing")
+    assert resp.status == 401
+    assert await resp.json() == {"error": "unauthorized"}

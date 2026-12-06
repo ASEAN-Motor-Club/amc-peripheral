@@ -5,6 +5,8 @@ Runs alongside the Discord bot in the same event loop, sharing RadioCog.
 
 Auth: Discord OAuth2 code exchange + access_token validation via Discord API.
 """
+import asyncio
+import hmac
 import logging
 from functools import wraps
 from typing import Any
@@ -12,13 +14,19 @@ from typing import Any
 import aiohttp
 from aiohttp import web
 
+from amc_peripheral import settings
+from amc_peripheral.radio.radio_server import (
+    get_current_song_metadata,
+    get_listener_count,
+    parse_song_info,
+)
 from amc_peripheral.settings import (
     DISCORD_CLIENT_ID,
     DISCORD_CLIENT_SECRET,
-    GUILD_ID,
     DJ_ROLE_ID,
+    GUILD_ID,
+    RADIO_API_HOST,
 )
-from amc_peripheral.radio.radio_server import get_current_song_metadata, parse_song_info
 
 log = logging.getLogger(__name__)
 
@@ -90,6 +98,24 @@ def require_loopback(fn):
         peer = request.remote or ""
         if peer not in ("127.0.0.1", "::1"):
             return web.json_response({"error": "forbidden"}, status=403)
+        return await fn(request)
+
+    return wrapper
+
+
+def require_internal_auth(fn):
+    """Verify X-Internal-Token via hmac.compare_digest; fail closed when unset."""
+
+    @wraps(fn)
+    async def wrapper(request: web.Request) -> web.Response:
+        expected = (getattr(settings, "RADIO_INTERNAL_TOKEN", "") or "").strip()
+        if not expected:
+            return web.json_response(
+                {"error": "internal_auth_unconfigured"}, status=503
+            )
+        provided = request.headers.get("X-Internal-Token", "")
+        if not provided or not hmac.compare_digest(provided, expected):
+            return web.json_response({"error": "unauthorized"}, status=401)
         return await fn(request)
 
     return wrapper
@@ -184,7 +210,7 @@ async def handle_queue_song(request: web.Request) -> web.Response:
             bypass_throttling=bypass,
         )
         return web.json_response({"ok": True, "title": title})
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         return web.json_response({"error": str(e)}, status=400)
 
 
@@ -267,7 +293,7 @@ async def handle_queue_trending(request: web.Request) -> web.Response:
         )
         cog.db.add_auto_queue(song_title=str(title))
         return web.json_response({"ok": True, "title": title})
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         return web.json_response({"error": str(e)}, status=400)
 
 
@@ -331,6 +357,160 @@ async def handle_internal_queue_playlist(request: web.Request) -> web.Response:
 
 
 # ---------------------------------------------------------------------------
+# Internal service bridge — X-Internal-Token protected (cross-host backend)
+# ---------------------------------------------------------------------------
+
+
+@require_internal_auth
+async def handle_internal_status(request: web.Request) -> web.Response:
+    """Return live radio status, listener count, recent requests, and top liked."""
+    http_session: aiohttp.ClientSession = request.app["http_session"]
+    cog = request.app["radio_cog"]
+
+    metadata, listeners = await asyncio.gather(
+        get_current_song_metadata(http_session),
+        get_listener_count(http_session),
+    )
+    song_info = parse_song_info(metadata) if metadata else None
+    if song_info:
+        like_count = cog.db.get_song_like_count(song_info["song_title"])
+        now_playing = {
+            "playing": True,
+            "song_title": song_info["song_title"],
+            "folder": song_info["folder"],
+            "requester": song_info["requester"],
+            "like_count": like_count,
+        }
+    else:
+        now_playing = {
+            "playing": False,
+            "song_title": None,
+            "folder": None,
+            "requester": None,
+            "like_count": 0,
+        }
+
+    recent_requests = cog.db.get_recent_requests(limit=20)
+    top_liked = cog.db.get_top_liked_songs(limit=10)
+    return web.json_response({
+        "now_playing": now_playing,
+        "listeners": int(listeners or 0),
+        "recent_requests": recent_requests,
+        "top_liked": top_liked,
+    })
+
+
+@require_internal_auth
+async def handle_internal_queue(request: web.Request) -> web.Response:
+    """Queue a song on behalf of an authenticated dashboard user."""
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"error": "bad_json"}, status=400)
+    if not isinstance(body, dict):
+        return web.json_response({"error": "bad_json"}, status=400)
+
+    query = str(body.get("query") or "").strip()
+    if not query:
+        return web.json_response({"error": "missing query"}, status=400)
+
+    requester = str(body.get("requester") or "").strip() or "Web User"
+    raw_discord_id = body.get("discord_id")
+    discord_id = str(raw_discord_id).strip() if raw_discord_id is not None else None
+    if discord_id == "":
+        discord_id = None
+    bypass = bool(body.get("bypass_throttling", False))
+
+    cog = request.app["radio_cog"]
+    try:
+        title, _ = await cog.request_song(
+            query,
+            requester=requester,
+            discord_id=discord_id,
+            bypass_throttling=bypass,
+        )
+        return web.json_response({"ok": True, "title": title})
+    except Exception as e:  # noqa: BLE001
+        return web.json_response({"error": str(e)}, status=400)
+
+
+async def _handle_internal_vote(request: web.Request, is_like: bool) -> web.Response:
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"error": "bad_json"}, status=400)
+    if not isinstance(body, dict):
+        return web.json_response({"error": "bad_json"}, status=400)
+
+    discord_id = str(body.get("discord_id") or "").strip()
+    if not discord_id:
+        return web.json_response({"error": "missing discord_id"}, status=400)
+
+    cog = request.app["radio_cog"]
+    http_session: aiohttp.ClientSession = request.app["http_session"]
+    metadata = await get_current_song_metadata(http_session)
+    if not metadata:
+        return web.json_response({"error": "nothing playing"}, status=400)
+
+    song_info = parse_song_info(metadata)
+    if not song_info:
+        return web.json_response({"error": "cannot identify song"}, status=400)
+
+    song_title = song_info["song_title"]
+    if is_like:
+        cog.db.add_like(discord_id=discord_id, song_title=song_title)
+    else:
+        cog.db.add_dislike(discord_id=discord_id, song_title=song_title)
+    like_count = cog.db.get_song_like_count(song_title)
+    return web.json_response({
+        "ok": True,
+        "song_title": song_title,
+        "like_count": like_count,
+    })
+
+
+@require_internal_auth
+async def handle_internal_like(request: web.Request) -> web.Response:
+    """Like the currently playing song for a given discord_id."""
+    return await _handle_internal_vote(request, is_like=True)
+
+
+@require_internal_auth
+async def handle_internal_dislike(request: web.Request) -> web.Response:
+    """Dislike the currently playing song for a given discord_id."""
+    return await _handle_internal_vote(request, is_like=False)
+
+
+@require_internal_auth
+async def handle_internal_skip(request: web.Request) -> web.Response:
+    """Skip the current track (admin-gated by backend)."""
+    cog = request.app["radio_cog"]
+    http_session: aiohttp.ClientSession = request.app["http_session"]
+    skipped = await cog.lq.skip_current_track(http_session, "song_requests")
+    if skipped is False:
+        return web.json_response({"error": "skip_failed"}, status=502)
+    return web.json_response({"ok": True})
+
+
+@require_internal_auth
+async def handle_internal_queue_trending(request: web.Request) -> web.Response:
+    """Queue a trending song from Last.fm (admin-gated by backend)."""
+    cog = request.app["radio_cog"]
+    try:
+        song_query = await cog._pick_trending_song()
+        title, _ = await cog.request_song(
+            song_query,
+            requester="DJ Annie",
+            discord_id=None,
+            bypass_throttling=True,
+        )
+        cog.db.add_auto_queue(song_title=str(title))
+        return web.json_response({"ok": True, "title": title})
+    except Exception as e:  # noqa: BLE001
+        return web.json_response({"error": str(e)}, status=400)
+
+
+# ---------------------------------------------------------------------------
 # CORS middleware
 # ---------------------------------------------------------------------------
 
@@ -378,6 +558,14 @@ def create_api_app(
     app.router.add_get("/internal/playlists", handle_internal_playlists)
     app.router.add_post("/internal/queue-playlist", handle_internal_queue_playlist)
 
+    # Internal service bridge — X-Internal-Token protected (cross-host backend)
+    app.router.add_get("/api/internal/status", handle_internal_status)
+    app.router.add_post("/api/internal/queue", handle_internal_queue)
+    app.router.add_post("/api/internal/like", handle_internal_like)
+    app.router.add_post("/api/internal/dislike", handle_internal_dislike)
+    app.router.add_post("/api/internal/skip", handle_internal_skip)
+    app.router.add_post("/api/internal/queue-trending", handle_internal_queue_trending)
+
     # Phase 2 — stubs
     for method, path in [
         ("GET", "/api/playlist"),
@@ -408,12 +596,13 @@ async def start_api_server(
     radio_cog: Any,
     http_session: aiohttp.ClientSession,
     port: int = 7001,
+    host: str = RADIO_API_HOST,
 ) -> web.AppRunner:
     """Start the API server. Call from the bot's event loop."""
     app = create_api_app(radio_cog, http_session)
     runner = web.AppRunner(app)
     await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", port)
+    site = web.TCPSite(runner, host, port)
     await site.start()
-    log.info(f"Radio API server listening on http://127.0.0.1:{port}")
+    log.info(f"Radio API server listening on http://{host}:{port}")
     return runner

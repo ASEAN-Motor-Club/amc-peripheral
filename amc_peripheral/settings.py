@@ -275,10 +275,12 @@ SHARRY_PASSWORD = os.environ.get("SHARRY_PASSWORD", "")
 # Backend Database (read-only PostgreSQL access via Tailscale)
 BACKEND_DB_URL = os.environ.get("BACKEND_DB_URL")
 
-# Radio Web Interface (Discord Activity)
+# Radio Web Interface (Discord Activity & Internal Bridge)
 DISCORD_CLIENT_ID = os.environ.get("DISCORD_CLIENT_ID", "")
 DISCORD_CLIENT_SECRET = os.environ.get("DISCORD_CLIENT_SECRET", "")
+RADIO_API_HOST = os.environ.get("RADIO_API_HOST", "127.0.0.1")
 RADIO_API_PORT = int(os.environ.get("RADIO_API_PORT", "7001"))
+RADIO_INTERNAL_TOKEN = os.environ.get("RADIO_INTERNAL_TOKEN", "")
 
 # Auction System
 AUCTION_CHANNEL_ID = int(os.environ.get("AUCTION_CHANNEL_ID", "0")) or None
