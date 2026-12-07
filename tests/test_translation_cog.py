@@ -126,3 +126,66 @@ def test_parse_completion_invalid_json_returns_none(cog):
     
     result = cog._parse_completion(TranslationResponse, completion)
     assert result is None
+
+
+@pytest.mark.asyncio
+async def test_ingest_dashboard_translations_posts_valid_languages(cog):
+    from types import SimpleNamespace
+
+    captured = {}
+
+    class FakeResp:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        captured["url"] = url
+        captured["headers"] = headers
+        captured["json"] = json
+        return FakeResp()
+
+    cog.bot.http_session = MagicMock()
+    cog.bot.http_session.post = fake_post
+
+    multi = SimpleNamespace(
+        english="Need fuel",
+        chinese="需要燃料",
+        indonesian="Butuh bensin",
+        thai="ต้องการน้ำมัน",
+        vietnamese="Cần nhiên liệu",
+        japanese="",
+    )
+
+    with (
+        patch("amc_peripheral.bot.translation_cog.RADIO_INTERNAL_TOKEN", "bridge-secret"),
+        patch("amc_peripheral.bot.translation_cog.BACKEND_API_URL", "http://asean-mt-server:9000"),
+    ):
+        await cog._ingest_dashboard_translations(
+            "Butuh bensin",
+            multi,
+            source_language="indonesian",
+            discord_message={
+                "discord_message_id": 123,
+                "channel_id": 1346744118130245682,
+                "author_name": "Driver",
+                "discord_user_id": 456,
+                "timestamp": "2026-12-07T15:00:00+00:00",
+            },
+        )
+
+    assert captured["url"] == "http://asean-mt-server:9000/api/dashboard/chat/ingest-translation"
+    assert captured["headers"] == {"X-Internal-Token": "bridge-secret"}
+    assert captured["json"]["source_language"] == "id"
+    assert captured["json"]["translations"] == {
+        "en": "Need fuel",
+        "zh-hans": "需要燃料",
+        "id": "Butuh bensin",
+        "th": "ต้องการน้ำมัน",
+        "vi": "Cần nhiên liệu",
+    }
+    assert captured["json"]["discord_message"]["author_name"] == "Driver"
