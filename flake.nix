@@ -585,12 +585,15 @@
               fi
             '');
 
-            # Rebuild the combined PEM + restart Icecast whenever ACME renews
-            # the radio cert (cert + key rotate together on renewal).
+            # Rebuild the combined PEM + restart Icecast only when ACME actually
+            # renews the radio cert. Watch full.pem with PathModified (written
+            # last during renewal, after fullchain.pem and key.pem) so routine
+            # `chmod 640 out/*` from no-op ACME runs does not trigger IN_ATTRIB,
+            # and compare bytes before restarting Icecast as a second guard.
             systemd.paths.icecast-cert-refresh = lib.mkIf cfg.icecast.tls.enable {
               description = "Rebuild Icecast TLS bundle on ACME renewal";
               wantedBy = ["multi-user.target"];
-              pathConfig.PathChanged = "/var/lib/acme/${cfg.nginx.domains.radio}/";
+              pathConfig.PathModified = "/var/lib/acme/${cfg.nginx.domains.radio}/full.pem";
             };
             systemd.services.icecast-cert-refresh = lib.mkIf cfg.icecast.tls.enable {
               description = "Client for icecast-cert-refresh.path";
@@ -598,12 +601,20 @@
               after = ["icecast.service"];
               serviceConfig.Type = "oneshot";
               script = ''
+                set -euo pipefail
+                tmp="${cfg.icecast.tls.certFile}.tmp"
+                trap '${pkgs.coreutils}/bin/rm -f "$tmp"' EXIT
+                umask 077
                 ${pkgs.coreutils}/bin/cat \
                   /var/lib/acme/${cfg.nginx.domains.radio}/fullchain.pem \
                   /var/lib/acme/${cfg.nginx.domains.radio}/key.pem \
-                  > ${cfg.icecast.tls.certFile}
-                ${pkgs.coreutils}/bin/chown nobody:nogroup ${cfg.icecast.tls.certFile}
-                ${pkgs.coreutils}/bin/chmod 600 ${cfg.icecast.tls.certFile}
+                  > "$tmp"
+                if [ -f ${cfg.icecast.tls.certFile} ] && ${pkgs.diffutils}/bin/cmp -s "$tmp" ${cfg.icecast.tls.certFile}; then
+                  exit 0
+                fi
+                ${pkgs.coreutils}/bin/chown nobody:nogroup "$tmp"
+                ${pkgs.coreutils}/bin/chmod 600 "$tmp"
+                ${pkgs.coreutils}/bin/mv -f "$tmp" ${cfg.icecast.tls.certFile}
                 ${pkgs.systemd}/bin/systemctl restart icecast.service
               '';
             };
