@@ -1439,6 +1439,12 @@
                     };
                   };
                 };
+                # Members drop video footage on the alias links; a raw phone
+                # clip alone can be several GB, so the upstream 1.5G default
+                # ("Maximum size of a share") rejects the upload mid-flight.
+                # 20G keeps a single share well under the ~200G free on /,
+                # and share.cleanup still reaps abandoned uploads.
+                share.max-size = "20G";
                 webapp.chunk-size = "100M";
               };
             };
