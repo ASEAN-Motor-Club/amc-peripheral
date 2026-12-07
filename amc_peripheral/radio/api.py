@@ -7,6 +7,7 @@ Auth: Discord OAuth2 code exchange + access_token validation via Discord API.
 """
 import asyncio
 import hmac
+import inspect
 import logging
 from functools import wraps
 from typing import Any
@@ -361,15 +362,67 @@ async def handle_internal_queue_playlist(request: web.Request) -> web.Response:
 # ---------------------------------------------------------------------------
 
 
+async def _safe_queue_length(cog: Any, http_session: aiohttp.ClientSession) -> int:
+    """Query Liquidsoap's pending song_requests queue length safely."""
+    lq = getattr(cog, "lq", None)
+    fn = getattr(lq, "get_queue_length", None)
+    if fn is None:
+        return 0
+    try:
+        res = fn(http_session, "song_requests")
+        if inspect.isawaitable(res):
+            res = await res
+        return max(0, int(res or 0))
+    except Exception:  # noqa: BLE001 - treat Liquidsoap probe failure as empty queue
+        return 0
+
+
+def _build_queued_songs(
+    cog: Any,
+    queue_len: int,
+    recent_requests: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Build ordered upcoming queued songs with requester attribution."""
+    if queue_len <= 0:
+        return []
+
+    entries = list(getattr(cog, "recent_queue_entries", []) or [])
+    selected: list[dict[str, Any]]
+    if len(entries) >= queue_len:
+        selected = entries[-queue_len:]
+    elif recent_requests:
+        # Fallback after bot restart: recent_requests is newest-first, so reversing the
+        # latest `queue_len` rows restores FIFO playback order.
+        selected = list(reversed(recent_requests[:queue_len]))
+    else:
+        titles = list(getattr(cog, "recent_song_queue", []) or [])[-queue_len:]
+        selected = [
+            {"song_title": str(title), "song_url": None, "requester_name": None}
+            for title in titles
+        ]
+
+    return [
+        {
+            "position": idx + 1,
+            "song_title": str(item.get("song_title") or ""),
+            "song_url": item.get("song_url"),
+            "requester_name": item.get("requester_name") or None,
+        }
+        for idx, item in enumerate(selected)
+        if item.get("song_title")
+    ]
+
+
 @require_internal_auth
 async def handle_internal_status(request: web.Request) -> web.Response:
-    """Return live radio status, listener count, recent requests, and top liked."""
+    """Return live radio status, listener count, queued songs, recent requests, and top liked."""
     http_session: aiohttp.ClientSession = request.app["http_session"]
     cog = request.app["radio_cog"]
 
-    metadata, listeners = await asyncio.gather(
+    metadata, listeners, queue_len = await asyncio.gather(
         get_current_song_metadata(http_session),
         get_listener_count(http_session),
+        _safe_queue_length(cog, http_session),
     )
     song_info = parse_song_info(metadata) if metadata else None
     if song_info:
@@ -392,9 +445,11 @@ async def handle_internal_status(request: web.Request) -> web.Response:
 
     recent_requests = cog.db.get_recent_requests(limit=20)
     top_liked = cog.db.get_top_liked_songs(limit=10)
+    queued_songs = _build_queued_songs(cog, queue_len, recent_requests)
     return web.json_response({
         "now_playing": now_playing,
         "listeners": int(listeners or 0),
+        "queued_songs": queued_songs,
         "recent_requests": recent_requests,
         "top_liked": top_liked,
     })
