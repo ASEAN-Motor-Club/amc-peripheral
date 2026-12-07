@@ -625,6 +625,258 @@ async def handle_internal_queue_trending(request: web.Request) -> web.Response:
         return web.json_response({"error": str(e)}, status=400)
 
 
+def _parse_int_id(raw: str) -> int | None:
+    try:
+        val = int(raw)
+        return val if val > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+async def _read_json_body(request: web.Request) -> dict[str, Any]:
+    try:
+        data = await request.json()
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+@require_internal_auth
+async def handle_internal_playlists_list(request: web.Request) -> web.Response:
+    """Return user's playlists and community playlists."""
+    cog = request.app["radio_cog"]
+    discord_id = (request.query.get("discord_id") or "").strip()
+    all_rows = cog.db.get_all_playlists()
+    my_playlists = [row for row in all_rows if discord_id and str(row["discord_id"]) == discord_id]
+    community_playlists = [
+        row for row in all_rows if not discord_id or str(row["discord_id"]) != discord_id
+    ]
+    cap = int(getattr(cog, "PLAYLIST_PLAY_CAP", 10))
+    return web.json_response({
+        "my_playlists": my_playlists,
+        "community_playlists": community_playlists,
+        "play_cap": cap,
+    })
+
+
+@require_internal_auth
+async def handle_internal_playlist_detail(request: web.Request) -> web.Response:
+    """Return a single playlist and its ordered songs."""
+    playlist_id = _parse_int_id(request.match_info.get("playlist_id", ""))
+    if playlist_id is None:
+        return web.json_response({"error": "invalid_playlist_id"}, status=400)
+    cog = request.app["radio_cog"]
+    pl = cog.db.get_playlist_by_id(playlist_id)
+    if not pl:
+        return web.json_response({"error": "not_found"}, status=404)
+    discord_id = (request.query.get("discord_id") or "").strip()
+    songs = cog.db.get_playlist_songs(playlist_id)
+    return web.json_response({
+        "playlist": {**pl, "song_count": len(songs)},
+        "songs": songs,
+        "is_owner": bool(discord_id and str(pl["discord_id"]) == discord_id),
+        "play_cap": int(getattr(cog, "PLAYLIST_PLAY_CAP", 10)),
+    })
+
+
+@require_internal_auth
+async def handle_internal_playlist_create(request: web.Request) -> web.Response:
+    """Create a new user playlist."""
+    body = await _read_json_body(request)
+    discord_id = str(body.get("discord_id") or "").strip()
+    name = str(body.get("name") or "").strip()
+    if not discord_id:
+        return web.json_response({"error": "missing_discord_id"}, status=400)
+    if not name or len(name) > 80:
+        return web.json_response({"error": "invalid_name"}, status=400)
+    cog = request.app["radio_cog"]
+    try:
+        pk = cog.db.create_playlist(discord_id=discord_id, name=name)
+    except Exception as e:  # noqa: BLE001
+        return web.json_response({"error": str(e)}, status=409)
+    pl = cog.db.get_playlist_by_id(pk)
+    return web.json_response({"ok": True, "playlist": {**(pl or {}), "song_count": 0}}, status=201)
+
+
+def _require_owned_playlist(
+    cog: Any,
+    raw_playlist_id: str,
+    discord_id: str,
+) -> tuple[dict[str, Any] | None, web.Response | None]:
+    playlist_id = _parse_int_id(raw_playlist_id)
+    if playlist_id is None:
+        return None, web.json_response({"error": "invalid_playlist_id"}, status=400)
+    if not discord_id:
+        return None, web.json_response({"error": "missing_discord_id"}, status=400)
+    pl = cog.db.get_playlist_by_id(playlist_id)
+    if not pl:
+        return None, web.json_response({"error": "not_found"}, status=404)
+    if str(pl["discord_id"]) != discord_id:
+        return None, web.json_response({"error": "forbidden"}, status=403)
+    return pl, None
+
+
+@require_internal_auth
+async def handle_internal_playlist_rename(request: web.Request) -> web.Response:
+    """Rename an owned playlist."""
+    body = await _read_json_body(request)
+    discord_id = str(body.get("discord_id") or "").strip()
+    name = str(body.get("name") or "").strip()
+    if not name or len(name) > 80:
+        return web.json_response({"error": "invalid_name"}, status=400)
+    cog = request.app["radio_cog"]
+    pl, err_resp = _require_owned_playlist(
+        cog, request.match_info.get("playlist_id", ""), discord_id
+    )
+    if err_resp is not None:
+        return err_resp
+    assert pl is not None
+    playlist_id = int(pl["id"])
+    err = cog.db.rename_playlist_by_id(discord_id, playlist_id, name)
+    if err:
+        return web.json_response({"error": err}, status=409)
+    updated = cog.db.get_playlist_by_id(playlist_id)
+    songs = cog.db.get_playlist_songs(playlist_id)
+    return web.json_response({"ok": True, "playlist": {**(updated or {}), "song_count": len(songs)}})
+
+
+@require_internal_auth
+async def handle_internal_playlist_delete(request: web.Request) -> web.Response:
+    """Delete an owned playlist."""
+    body = await _read_json_body(request)
+    discord_id = str(body.get("discord_id") or request.query.get("discord_id") or "").strip()
+    cog = request.app["radio_cog"]
+    pl, err_resp = _require_owned_playlist(
+        cog, request.match_info.get("playlist_id", ""), discord_id
+    )
+    if err_resp is not None:
+        return err_resp
+    assert pl is not None
+    cog.db.delete_playlist_by_id(discord_id, int(pl["id"]))
+    return web.json_response({"ok": True})
+
+
+@require_internal_auth
+async def handle_internal_playlist_add_song(request: web.Request) -> web.Response:
+    """Add a song query/title to an owned playlist."""
+    body = await _read_json_body(request)
+    discord_id = str(body.get("discord_id") or "").strip()
+    query = str(body.get("query") or "").strip()
+    title = str(body.get("title") or query).strip()
+    if not query or len(query) > 200:
+        return web.json_response({"error": "invalid_query"}, status=400)
+    cog = request.app["radio_cog"]
+    pl, err_resp = _require_owned_playlist(
+        cog, request.match_info.get("playlist_id", ""), discord_id
+    )
+    if err_resp is not None:
+        return err_resp
+    assert pl is not None
+    playlist_id = int(pl["id"])
+    song_pk = cog.db.add_song_to_playlist(playlist_id, song_query=query, song_title=title[:200])
+    if song_pk is None:
+        return web.json_response({"error": "insert_failed"}, status=500)
+    songs = cog.db.get_playlist_songs(playlist_id)
+    added = next((s for s in songs if s["id"] == song_pk), None)
+    return web.json_response({"ok": True, "song": added, "songs": songs}, status=201)
+
+
+@require_internal_auth
+async def handle_internal_playlist_remove_song(request: web.Request) -> web.Response:
+    """Remove a song by id from an owned playlist."""
+    song_id = _parse_int_id(request.match_info.get("song_id", ""))
+    if song_id is None:
+        return web.json_response({"error": "invalid_song_id"}, status=400)
+    body = await _read_json_body(request)
+    discord_id = str(body.get("discord_id") or request.query.get("discord_id") or "").strip()
+    cog = request.app["radio_cog"]
+    pl, err_resp = _require_owned_playlist(
+        cog, request.match_info.get("playlist_id", ""), discord_id
+    )
+    if err_resp is not None:
+        return err_resp
+    assert pl is not None
+    playlist_id = int(pl["id"])
+    removed = cog.db.remove_playlist_songs(playlist_id, [song_id])
+    if not removed:
+        return web.json_response({"error": "song_not_found"}, status=404)
+    songs = cog.db.get_playlist_songs(playlist_id)
+    return web.json_response({"ok": True, "songs": songs})
+
+
+@require_internal_auth
+async def handle_internal_playlist_reorder(request: web.Request) -> web.Response:
+    """Move a song up or down in an owned playlist."""
+    body = await _read_json_body(request)
+    discord_id = str(body.get("discord_id") or "").strip()
+    song_id = _parse_int_id(str(body.get("song_id") or ""))
+    direction = str(body.get("direction") or "").strip().lower()
+    if song_id is None or direction not in ("up", "down"):
+        return web.json_response({"error": "invalid_reorder_params"}, status=400)
+    cog = request.app["radio_cog"]
+    pl, err_resp = _require_owned_playlist(
+        cog, request.match_info.get("playlist_id", ""), discord_id
+    )
+    if err_resp is not None:
+        return err_resp
+    assert pl is not None
+    playlist_id = int(pl["id"])
+    moved = cog.db.reorder_playlist_song(playlist_id, song_id, direction)
+    songs = cog.db.get_playlist_songs(playlist_id)
+    return web.json_response({"ok": True, "moved": moved, "songs": songs})
+
+
+@require_internal_auth
+async def handle_internal_playlist_clear(request: web.Request) -> web.Response:
+    """Clear all songs from an owned playlist."""
+    body = await _read_json_body(request)
+    discord_id = str(body.get("discord_id") or "").strip()
+    cog = request.app["radio_cog"]
+    pl, err_resp = _require_owned_playlist(
+        cog, request.match_info.get("playlist_id", ""), discord_id
+    )
+    if err_resp is not None:
+        return err_resp
+    assert pl is not None
+    removed = cog.db.clear_playlist_songs(int(pl["id"]))
+    return web.json_response({"ok": True, "removed": removed, "songs": []})
+
+
+@require_internal_auth
+async def handle_internal_playlist_play(request: web.Request) -> web.Response:
+    """Queue songs from a playlist (any owner) asynchronously."""
+    playlist_id = _parse_int_id(request.match_info.get("playlist_id", ""))
+    if playlist_id is None:
+        return web.json_response({"error": "invalid_playlist_id"}, status=400)
+    body = await _read_json_body(request)
+    requester = str(body.get("requester") or "Dashboard Listener").strip() or "Dashboard Listener"
+    cog = request.app["radio_cog"]
+    pl = cog.db.get_playlist_by_id(playlist_id)
+    if not pl:
+        return web.json_response({"error": "not_found"}, status=404)
+    songs = cog.db.get_playlist_songs(playlist_id)
+    if not songs:
+        return web.json_response({"error": "empty_playlist", "playlist": pl["name"]}, status=400)
+
+    async def _notify(msg: str) -> None:
+        log.info("playlist queue (dashboard, id=%s): %s", playlist_id, msg)
+
+    coro = cog._play_user_playlist(songs, requester, _notify)
+    bot_loop = getattr(getattr(cog, "bot", None), "loop", None)
+    if isinstance(bot_loop, asyncio.AbstractEventLoop):
+        bot_loop.create_task(coro)
+    else:
+        asyncio.create_task(coro)
+
+    cap = int(getattr(cog, "PLAYLIST_PLAY_CAP", 10))
+    return web.json_response({
+        "ok": True,
+        "playlist": pl["name"],
+        "total": len(songs),
+        "queued": min(len(songs), cap),
+    })
+
+
 # ---------------------------------------------------------------------------
 # CORS middleware
 # ---------------------------------------------------------------------------
@@ -681,6 +933,19 @@ def create_api_app(
     app.router.add_post("/api/internal/dislike", handle_internal_dislike)
     app.router.add_post("/api/internal/skip", handle_internal_skip)
     app.router.add_post("/api/internal/queue-trending", handle_internal_queue_trending)
+    app.router.add_get("/api/internal/playlists/list", handle_internal_playlists_list)
+    app.router.add_get("/api/internal/playlists/{playlist_id}", handle_internal_playlist_detail)
+    app.router.add_post("/api/internal/playlists", handle_internal_playlist_create)
+    app.router.add_patch("/api/internal/playlists/{playlist_id}", handle_internal_playlist_rename)
+    app.router.add_delete("/api/internal/playlists/{playlist_id}", handle_internal_playlist_delete)
+    app.router.add_post("/api/internal/playlists/{playlist_id}/songs", handle_internal_playlist_add_song)
+    app.router.add_delete(
+        "/api/internal/playlists/{playlist_id}/songs/{song_id}",
+        handle_internal_playlist_remove_song,
+    )
+    app.router.add_post("/api/internal/playlists/{playlist_id}/reorder", handle_internal_playlist_reorder)
+    app.router.add_post("/api/internal/playlists/{playlist_id}/clear", handle_internal_playlist_clear)
+    app.router.add_post("/api/internal/playlists/{playlist_id}/play", handle_internal_playlist_play)
 
     # Phase 2 — stubs
     for method, path in [

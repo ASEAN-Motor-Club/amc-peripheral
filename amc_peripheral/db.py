@@ -589,6 +589,53 @@ class RadioDB:
         """
         return list(self.db.query(query, [str(discord_id)]))
 
+    def get_all_playlists(self) -> list[dict]:
+        """Get all playlists across all owners with song counts."""
+        query = """
+            SELECT p.*, COUNT(s.id) as song_count
+            FROM user_playlists p
+            LEFT JOIN playlist_songs s ON s.playlist_id = p.id
+            GROUP BY p.id
+            ORDER BY p.created_at DESC
+        """
+        return list(self.db.query(query))
+
+    def get_playlist_by_id(self, playlist_id: int) -> dict | None:
+        """Get a playlist by primary key id."""
+        rows = list(self.db["user_playlists"].rows_where("id = ?", [playlist_id]))
+        return rows[0] if rows else None
+
+    def delete_playlist_by_id(self, discord_id: str, playlist_id: int) -> bool:
+        """Delete an owned playlist by id and all its songs."""
+        pl = self.get_playlist_by_id(playlist_id)
+        if not pl or str(pl["discord_id"]) != str(discord_id):
+            return False
+        with self.db.conn:
+            self.db.execute("DELETE FROM playlist_songs WHERE playlist_id = ?", [playlist_id])
+            # pyrefly: ignore [missing-attribute]
+            self.db["user_playlists"].delete(playlist_id)
+        return True
+
+    def rename_playlist_by_id(self, discord_id: str, playlist_id: int, new_name: str) -> str | None:
+        """Rename an owned playlist by id. Returns an error string, or None on success."""
+        pl = self.get_playlist_by_id(playlist_id)
+        if not pl or str(pl["discord_id"]) != str(discord_id):
+            return "Playlist not found."
+        normalized_new = new_name.strip().lower()
+        if not normalized_new:
+            return "Playlist name cannot be empty."
+        if normalized_new == pl["name"]:
+            return None
+        try:
+            with self.db.conn:
+                self.db.execute(
+                    "UPDATE user_playlists SET name = ? WHERE id = ?",
+                    [normalized_new, playlist_id],
+                )
+        except Exception:  # noqa: BLE001 - UNIQUE violation = name already exists
+            return f"Playlist '{normalized_new}' already exists."
+        return None
+
     def add_song_to_playlist(self, playlist_id: int, song_query: str, song_title: str) -> int | None:
         """Add a song to a playlist. Position is auto-assigned."""
         # Get next position
