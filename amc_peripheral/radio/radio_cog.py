@@ -826,6 +826,7 @@ class RadioCog(commands.Cog):
         self._habits_cache: list[dict] = []
         self._habits_cached_at: float = 0.0
         self.recent_song_queue = deque(maxlen=10)
+        self.recent_queue_entries = deque(maxlen=20)
         # Intro cadence state: how many songs queued since the last spoken
         # intro, and who queued the previous one.
         self._songs_since_intro = 0
@@ -4114,6 +4115,13 @@ Script:
         self.user_requests.setdefault(requester, [])
         self.user_requests[requester].append(datetime.now(self.local_tz))
         self.recent_song_queue.append(title)
+        self.recent_queue_entries.append(
+            {
+                "song_title": str(title),
+                "song_url": str(webpage_url) if webpage_url else None,
+                "requester_name": requester,
+            }
+        )
         # Advance intro cadence counters (every intro'd song resets the gap)
         if intro_path:
             self._songs_since_intro = 1

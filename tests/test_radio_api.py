@@ -296,3 +296,82 @@ async def test_internal_user_requests_matches_identity_and_rerequest_rules(api_c
     empty_resp = await client.get("/api/internal/my-requests", headers=headers)
     assert empty_resp.status == 200
     assert await empty_resp.json() == {"requests": [], "recent_queue_size": 2}
+
+
+@pytest.mark.asyncio
+async def test_internal_status_includes_queued_songs_with_requester(api_client):
+    client, cog, _db = api_client
+    headers = {"X-Internal-Token": "secret-bridge-token"}
+    cog.lq.get_queue_length = AsyncMock(return_value=2)
+    cog.recent_queue_entries = [
+        {"song_title": "Already Playing", "song_url": "https://youtu.be/0", "requester_name": "Alice"},
+        {"song_title": "Gas Gas Gas", "song_url": "https://youtu.be/1", "requester_name": "Bob"},
+        {"song_title": "Deja Vu", "song_url": "https://youtu.be/2", "requester_name": "Charlie"},
+    ]
+
+    with (
+        patch.object(radio_api, "get_current_song_metadata", AsyncMock(return_value=None)),
+        patch.object(radio_api, "get_listener_count", AsyncMock(return_value=5)),
+    ):
+        resp = await client.get("/api/internal/status", headers=headers)
+
+    assert resp.status == 200
+    body = await resp.json()
+    assert body["queued_songs"] == [
+        {
+            "position": 1,
+            "song_title": "Gas Gas Gas",
+            "song_url": "https://youtu.be/1",
+            "requester_name": "Bob",
+        },
+        {
+            "position": 2,
+            "song_title": "Deja Vu",
+            "song_url": "https://youtu.be/2",
+            "requester_name": "Charlie",
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_internal_status_queued_songs_falls_back_to_recent_requests(api_client):
+    client, cog, db = api_client
+    headers = {"X-Internal-Token": "secret-bridge-token"}
+    cog.lq.get_queue_length = AsyncMock(return_value=2)
+    cog.recent_queue_entries = []
+
+    db.add_request(
+        discord_id="1",
+        song_title="First Queued",
+        song_url="https://youtu.be/a",
+        requester_name="Alice",
+    )
+    db.add_request(
+        discord_id="2",
+        song_title="Second Queued",
+        song_url="https://youtu.be/b",
+        requester_name="Bob",
+    )
+
+    with (
+        patch.object(radio_api, "get_current_song_metadata", AsyncMock(return_value=None)),
+        patch.object(radio_api, "get_listener_count", AsyncMock(return_value=2)),
+    ):
+        resp = await client.get("/api/internal/status", headers=headers)
+
+    assert resp.status == 200
+    body = await resp.json()
+    assert body["queued_songs"] == [
+        {
+            "position": 1,
+            "song_title": "First Queued",
+            "song_url": "https://youtu.be/a",
+            "requester_name": "Alice",
+        },
+        {
+            "position": 2,
+            "song_title": "Second Queued",
+            "song_url": "https://youtu.be/b",
+            "requester_name": "Bob",
+        },
+    ]
