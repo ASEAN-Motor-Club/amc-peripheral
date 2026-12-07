@@ -1,12 +1,15 @@
 import asyncio
 import logging
 import re
+import aiohttp
 import discord
 from discord import app_commands, Locale
 from discord.ext import commands
 from openai import AsyncOpenAI
 from amc_peripheral.settings import (
+    BACKEND_API_URL,
     OPENAI_API_KEY_OPENROUTER,
+    RADIO_INTERNAL_TOKEN,
     TRANSLATION_AI_MODEL,
     GENERAL_CHANNEL_ID,
     GAME_CHAT_CHANNEL_ID,
@@ -115,6 +118,60 @@ class TranslationCog(commands.Cog):
         
         # Register context menus on bot tree (can't be defined as class methods)
         self._register_context_menus()
+
+    _LANG_TO_CODE = {
+        "english": "en",
+        "chinese": "zh-hans",
+        "indonesian": "id",
+        "thai": "th",
+        "vietnamese": "vi",
+        "japanese": "ja",
+    }
+
+    async def _ingest_dashboard_translations(
+        self,
+        text: str,
+        multi_result,
+        *,
+        source_language: str = "",
+        discord_message: dict | None = None,
+    ) -> None:
+        """Share pre-computed Discord translations and language-channel posts with amc-backend."""
+        token = (RADIO_INTERNAL_TOKEN or "").strip()
+        base_url = (BACKEND_API_URL or "").strip().rstrip("/")
+        session = getattr(self.bot, "http_session", None)
+        if not token or not base_url or session is None or not text.strip():
+            return
+
+        translations: dict[str, str] = {}
+        for attr, code in self._LANG_TO_CODE.items():
+            val = getattr(multi_result, attr, None)
+            if val and not is_garbage_translation(str(val)):
+                translations[code] = str(val).strip()
+
+        if not translations and discord_message is None:
+            return
+
+        payload: dict = {
+            "text": text,
+            "translations": translations,
+            "source_language": self._LANG_TO_CODE.get(source_language, source_language),
+            "model": TRANSLATION_AI_MODEL,
+        }
+        if discord_message is not None:
+            payload["discord_message"] = discord_message
+
+        try:
+            async with session.post(
+                f"{base_url}/api/dashboard/chat/ingest-translation",
+                headers={"X-Internal-Token": token},
+                json=payload,
+                timeout=aiohttp.ClientTimeout(total=5.0),
+            ) as resp:
+                if resp.status >= 400:
+                    log.warning("Dashboard chat translation ingest returned %s", resp.status)
+        except Exception as e:
+            log.warning("Failed to ingest dashboard chat translation: %s", e)
 
     def _register_context_menus(self):
         """Register context menu commands on the bot's command tree."""
@@ -442,6 +499,11 @@ class TranslationCog(commands.Cog):
                             # pyrefly: ignore [missing-attribute]
                             formatted = self.format_with_username(player_name, str(translated_text), original_content=message_content)
                             await channel.send(formatted, allowed_mentions=discord.AllowedMentions.none())
+
+                    await self._ingest_dashboard_translations(
+                        message_content,
+                        result,
+                    )
                     
                 except Exception as e:
                     log.error(f"Error translating game message: {e}", exc_info=True)
@@ -511,6 +573,19 @@ class TranslationCog(commands.Cog):
                     
                     # Track context for future translations
                     username, content = self.extract_username_and_content(message.content)
+                    clean_content = content or message.content
+                    await self._ingest_dashboard_translations(
+                        clean_content,
+                        multi_result,
+                        source_language=lang,
+                        discord_message={
+                            "discord_message_id": message.id,
+                            "channel_id": message.channel.id,
+                            "author_name": username or message.author.display_name,
+                            "discord_user_id": message.author.id,
+                            "timestamp": message.created_at.isoformat(),
+                        },
+                    )
                     self.messages.append(f"{username or message.author.display_name}: {content}")
                     if len(self.messages) > 15:
                         self.messages.pop(0)
