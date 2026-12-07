@@ -15,6 +15,7 @@ from amc_peripheral.radio import api as radio_api
 def _make_cog(db: RadioDB) -> MagicMock:
     cog = MagicMock()
     cog.db = db
+    cog.recent_song_queue = []
     cog.request_song = AsyncMock(return_value=("Initial D - Deja Vu", 210))
     cog._pick_trending_song = AsyncMock(return_value="Nightcall - Kavinsky")
     cog.lq = MagicMock()
@@ -50,6 +51,7 @@ async def test_internal_endpoints_fail_closed_when_token_unconfigured(
 
     for method, path in [
         ("GET", "/api/internal/status"),
+        ("GET", "/api/internal/my-requests"),
         ("POST", "/api/internal/queue"),
         ("POST", "/api/internal/like"),
         ("POST", "/api/internal/dislike"),
@@ -240,3 +242,57 @@ async def test_existing_discord_activity_routes_remain_untouched(api_client):
     resp = await client.get("/api/now-playing")
     assert resp.status == 401
     assert await resp.json() == {"error": "unauthorized"}
+
+
+@pytest.mark.asyncio
+async def test_internal_user_requests_matches_identity_and_rerequest_rules(api_client):
+    client, cog, db = api_client
+    headers = {"X-Internal-Token": "secret-bridge-token"}
+
+    # Auth guard
+    unauth = await client.get("/api/internal/my-requests")
+    assert unauth.status == 401
+
+    # Seed history:
+    # 1. Matched by discord_id (Discord /song_request or web)
+    db.add_request("111", "Deja Vu", "https://youtu.be/dejavu", "DiscordAlias")
+    # 2. Matched by case-insensitive character name (in-game /song_request has discord_id=None)
+    db.add_request(None, "Running in the 90s", "https://youtu.be/90s", "takumi")
+    # 3. Older track eligible to re-request
+    db.add_request("111", "Night of Fire", "https://youtu.be/fire", "Takumi")
+    # 4. Different user's track (must NOT be returned)
+    db.add_request("999", "Someone Else Track", "https://youtu.be/other", "Keisuke")
+
+    # Deja Vu is currently playing, Running in the 90s was recently queued
+    cog.recent_song_queue = ["Running in the 90s", "Deja Vu"]
+
+    with patch.object(
+        radio_api,
+        "get_current_song_metadata",
+        AsyncMock(return_value={"filename": "/var/lib/radio/requests/DiscordAlias-Deja Vu.webm"}),
+    ):
+        resp = await client.get(
+            "/api/internal/my-requests",
+            headers=headers,
+            params=[("discord_id", "111"), ("requester_name", "Takumi")],
+        )
+        assert resp.status == 200
+        body = await resp.json()
+
+    assert body["recent_queue_size"] == 2
+    by_title = {item["song_title"]: item for item in body["requests"]}
+    assert set(by_title) == {"Deja Vu", "Running in the 90s", "Night of Fire"}
+
+    assert by_title["Deja Vu"]["can_rerequest"] is False
+    assert by_title["Deja Vu"]["blocked_reason"] == "now_playing"
+
+    assert by_title["Running in the 90s"]["can_rerequest"] is False
+    assert by_title["Running in the 90s"]["blocked_reason"] == "recently_queued"
+
+    assert by_title["Night of Fire"]["can_rerequest"] is True
+    assert by_title["Night of Fire"]["blocked_reason"] is None
+
+    # No identity filters -> empty list
+    empty_resp = await client.get("/api/internal/my-requests", headers=headers)
+    assert empty_resp.status == 200
+    assert await empty_resp.json() == {"requests": [], "recent_queue_size": 2}

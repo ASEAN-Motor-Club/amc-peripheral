@@ -401,6 +401,66 @@ async def handle_internal_status(request: web.Request) -> web.Response:
 
 
 @require_internal_auth
+async def handle_internal_user_requests(request: web.Request) -> web.Response:
+    """Return a player's previous song requests and AMC Radio re-request eligibility."""
+    http_session: aiohttp.ClientSession = request.app["http_session"]
+    cog = request.app["radio_cog"]
+
+    discord_id = (request.query.get("discord_id") or "").strip() or None
+    requester_names = [
+        name.strip()
+        for name in request.query.getall("requester_name", [])
+        if name and name.strip()
+    ]
+    try:
+        limit = max(1, min(int(request.query.get("limit", "30")), 50))
+    except (TypeError, ValueError):
+        limit = 30
+
+    rows = cog.db.get_requests_for_player(
+        discord_id=discord_id,
+        requester_names=requester_names,
+        limit=limit,
+    )
+
+    metadata = await get_current_song_metadata(http_session)
+    song_info = parse_song_info(metadata) if metadata else None
+    now_playing_title = (
+        str(song_info["song_title"]).lower().strip()
+        if song_info and song_info.get("song_title")
+        else None
+    )
+    recent_titles = {
+        str(title).lower().strip()
+        for title in getattr(cog, "recent_song_queue", [])
+        if title
+    }
+
+    enriched: list[dict[str, Any]] = []
+    for row in rows:
+        norm_title = str(row.get("song_title") or "").lower().strip()
+        if now_playing_title and norm_title == now_playing_title:
+            can_rerequest = False
+            blocked_reason = "now_playing"
+        elif norm_title and norm_title in recent_titles:
+            can_rerequest = False
+            blocked_reason = "recently_queued"
+        else:
+            can_rerequest = True
+            blocked_reason = None
+        enriched.append({
+            **row,
+            "can_rerequest": can_rerequest,
+            "blocked_reason": blocked_reason,
+        })
+
+    return web.json_response({
+        "requests": enriched,
+        "recent_queue_size": len(recent_titles),
+    })
+
+
+@require_internal_auth
 async def handle_internal_queue(request: web.Request) -> web.Response:
     """Queue a song on behalf of an authenticated dashboard user."""
     try:
@@ -560,6 +620,7 @@ def create_api_app(
 
     # Internal service bridge — X-Internal-Token protected (cross-host backend)
     app.router.add_get("/api/internal/status", handle_internal_status)
+    app.router.add_get("/api/internal/my-requests", handle_internal_user_requests)
     app.router.add_post("/api/internal/queue", handle_internal_queue)
     app.router.add_post("/api/internal/like", handle_internal_like)
     app.router.add_post("/api/internal/dislike", handle_internal_dislike)

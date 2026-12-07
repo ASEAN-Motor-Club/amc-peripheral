@@ -185,6 +185,47 @@ class RadioDB:
             "discord_id = ?", [str(discord_id)], order_by="requested_at desc", limit=limit
         ))
 
+    def get_requests_for_player(
+        self,
+        discord_id: str | None = None,
+        requester_names: list[str] | None = None,
+        limit: int = 50,
+    ) -> list[dict]:
+        """Get recent requests matching a player's discord_id or character names."""
+        clauses: list[str] = []
+        params: list[object] = []
+
+        cleaned_id = str(discord_id).strip() if discord_id is not None else ""
+        if cleaned_id:
+            clauses.append("discord_id = ?")
+            params.append(cleaned_id)
+
+        cleaned_names = list(
+            dict.fromkeys(
+                name.strip().lower()
+                for name in (requester_names or [])
+                if isinstance(name, str) and name.strip()
+            )
+        )
+        if cleaned_names:
+            placeholders = ", ".join("?" for _ in cleaned_names)
+            clauses.append(f"LOWER(TRIM(requester_name)) IN ({placeholders})")
+            params.extend(cleaned_names)
+
+        if not clauses:
+            return []
+
+        capped_limit = max(1, min(int(limit), 100))
+        query = f"""
+            SELECT id, discord_id, song_title, song_url, requester_name, requested_at
+            FROM song_requests
+            WHERE {" OR ".join(clauses)}
+            ORDER BY requested_at DESC, id DESC
+            LIMIT ?
+        """
+        params.append(capped_limit)
+        return list(self.db.query(query, params))
+
     def get_top_requested_songs(
         self,
         limit: int = 10,
