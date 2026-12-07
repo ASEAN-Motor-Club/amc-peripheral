@@ -375,3 +375,110 @@ async def test_internal_status_queued_songs_falls_back_to_recent_requests(api_cl
             "requester_name": "Bob",
         },
     ]
+
+
+@pytest.mark.asyncio
+async def test_internal_playlists_crud_reorder_and_play(api_client):
+    client, cog, _db = api_client
+    cog.PLAYLIST_PLAY_CAP = 10
+    cog._play_user_playlist = AsyncMock()
+    cog.bot = MagicMock()
+    cog.bot.loop = None
+    headers = {"X-Internal-Token": "secret-bridge-token"}
+
+    # Create playlist for user 111
+    create_resp = await client.post(
+        "/api/internal/playlists",
+        headers=headers,
+        json={"discord_id": "111", "name": "Eurobeat Mix"},
+    )
+    assert create_resp.status == 201
+    pl = (await create_resp.json())["playlist"]
+    pl_id = pl["id"]
+    assert pl["name"] == "eurobeat mix"
+
+    # Add two songs
+    s1 = await client.post(
+        f"/api/internal/playlists/{pl_id}/songs",
+        headers=headers,
+        json={"discord_id": "111", "query": "Gas Gas Gas", "title": "Manuel - Gas Gas Gas"},
+    )
+    assert s1.status == 201
+    s2 = await client.post(
+        f"/api/internal/playlists/{pl_id}/songs",
+        headers=headers,
+        json={"discord_id": "111", "query": "Deja Vu"},
+    )
+    assert s2.status == 201
+    songs = (await s2.json())["songs"]
+    assert [s["song_title"] for s in songs] == ["Manuel - Gas Gas Gas", "Deja Vu"]
+
+    # Reorder second song up
+    re_resp = await client.post(
+        f"/api/internal/playlists/{pl_id}/reorder",
+        headers=headers,
+        json={"discord_id": "111", "song_id": songs[1]["id"], "direction": "up"},
+    )
+    assert re_resp.status == 200
+    re_songs = (await re_resp.json())["songs"]
+    assert [s["song_title"] for s in re_songs] == ["Deja Vu", "Manuel - Gas Gas Gas"]
+
+    # Non-owner cannot rename or delete, but can view and play
+    forbid_resp = await client.patch(
+        f"/api/internal/playlists/{pl_id}",
+        headers=headers,
+        json={"discord_id": "222", "name": "hijacked"},
+    )
+    assert forbid_resp.status == 403
+
+    list_resp = await client.get("/api/internal/playlists/list?discord_id=222", headers=headers)
+    assert list_resp.status == 200
+    list_data = await list_resp.json()
+    assert list_data["my_playlists"] == []
+    assert len(list_data["community_playlists"]) == 1
+
+    play_resp = await client.post(
+        f"/api/internal/playlists/{pl_id}/play",
+        headers=headers,
+        json={"requester": "OtherDriver"},
+    )
+    assert play_resp.status == 200
+    assert await play_resp.json() == {
+        "ok": True,
+        "playlist": "eurobeat mix",
+        "total": 2,
+        "queued": 2,
+    }
+    cog._play_user_playlist.assert_called_once()
+
+    # Owner renames, removes one song, clears, and deletes
+    rename_resp = await client.patch(
+        f"/api/internal/playlists/{pl_id}",
+        headers=headers,
+        json={"discord_id": "111", "name": "Night Run"},
+    )
+    assert rename_resp.status == 200
+    assert (await rename_resp.json())["playlist"]["name"] == "night run"
+
+    rem_resp = await client.delete(
+        f"/api/internal/playlists/{pl_id}/songs/{re_songs[0]['id']}",
+        headers=headers,
+        json={"discord_id": "111"},
+    )
+    assert rem_resp.status == 200
+    assert len((await rem_resp.json())["songs"]) == 1
+
+    clr_resp = await client.post(
+        f"/api/internal/playlists/{pl_id}/clear",
+        headers=headers,
+        json={"discord_id": "111"},
+    )
+    assert clr_resp.status == 200
+    assert (await clr_resp.json())["removed"] == 1
+
+    del_resp = await client.delete(
+        f"/api/internal/playlists/{pl_id}",
+        headers=headers,
+        json={"discord_id": "111"},
+    )
+    assert del_resp.status == 200
