@@ -126,7 +126,52 @@ class TranslationCog(commands.Cog):
         "thai": "th",
         "vietnamese": "vi",
         "japanese": "ja",
+        "russian": "ru",
     }
+
+    async def _fetch_cached_translations(
+        self, text: str
+    ) -> MultiTranslationWithEnglish | None:
+        """Return pre-cached translations from amc-backend if all target languages exist."""
+        token = (RADIO_INTERNAL_TOKEN or "").strip()
+        base_url = (BACKEND_API_URL or "").strip().rstrip("/")
+        session = getattr(self.bot, "http_session", None)
+        cleaned = (text or "").strip()
+        if not token or not base_url or session is None or not cleaned:
+            return None
+
+        try:
+            async with session.get(
+                f"{base_url}/api/dashboard/chat/cached-translations",
+                headers={"X-Internal-Token": token},
+                params={"text": cleaned},
+                timeout=aiohttp.ClientTimeout(total=1.5),
+            ) as resp:
+                if resp.status != 200:
+                    return None
+                data = await resp.json()
+        except Exception:
+            return None
+
+        translations = data.get("translations") if isinstance(data, dict) else None
+        if not isinstance(translations, dict):
+            return None
+
+        if not all(
+            isinstance(translations.get(code), str) and translations[code].strip()
+            for code in self._LANG_TO_CODE.values()
+        ):
+            return None
+
+        return MultiTranslationWithEnglish(
+            english=translations["en"],
+            chinese=translations["zh-hans"],
+            indonesian=translations["id"],
+            thai=translations["th"],
+            vietnamese=translations["vi"],
+            japanese=translations["ja"],
+            russian=translations["ru"],
+        )
 
     async def _ingest_dashboard_translations(
         self,
@@ -332,7 +377,11 @@ class TranslationCog(commands.Cog):
         )
 
     async def translate_multi_with_english(self, player_name, message, messages=[]):
-        """Translate message into English, Chinese, Indonesian, Thai, Vietnamese, and Japanese."""
+        """Translate message into English, Chinese, Indonesian, Thai, Vietnamese, Japanese, and Russian."""
+        cached = await self._fetch_cached_translations(message)
+        if cached is not None:
+            return cached
+
         sender = f" (from {player_name})" if player_name else ""
         return await self._translate_structured(
             MultiTranslationWithEnglish,
@@ -340,10 +389,10 @@ class TranslationCog(commands.Cog):
                 {
                     "role": "system",
                     "content": (
-                        "You are a game chat translator. Translate the message into all 6 languages: English, Chinese, Indonesian, Thai, Vietnamese, and Japanese.\n\n"
+                        "You are a game chat translator. Translate the message into all 7 languages: English, Chinese, Indonesian, Thai, Vietnamese, Japanese, and Russian.\n\n"
                         "CRITICAL RULES:\n"
                         "- NEVER return '...' or ellipsis or empty strings. Every language field MUST contain a real translation or the original text.\n"
-                        "- If the message is in English: set the 'english' field to the EXACT original text, then translate into the other 5 languages.\n"
+                        "- If the message is in English: set the 'english' field to the EXACT original text, then translate into the other 6 languages.\n"
                         "- If the message is in a non-English language (e.g. Chinese): translate it into English and the other languages, and set that source language field to the original text.\n"
                         "- Even short, informal, or slang messages (e.g. 'lol', 'ok', 'nice one') MUST be translated — use equivalent casual expressions in each language.\n"
                         "- If the message starts with a username prefix, translate only the content after it.\n"
@@ -371,7 +420,7 @@ class TranslationCog(commands.Cog):
                 {
                     "role": "system",
                     "content": (
-                        "Translate message into Chinese, Indonesian, Thai, Vietnamese and Japanese. "
+                        "Translate message into Chinese, Indonesian, Thai, Vietnamese, Japanese and Russian. "
                         "Casual tone. Auto-detect source language. If already in target language, keep as is. "
                         f"\n\nGLOSSARY:\n{GAME_GLOSSARY}\n\nCULTURAL ADAPTATION:\n{CULTURAL_ADAPTATION}"
                     ),
@@ -484,6 +533,7 @@ class TranslationCog(commands.Cog):
                         ("thai", result.thai),
                         ("vietnamese", result.vietnamese),
                         ("japanese", result.japanese),
+                        ("russian", result.russian),
                     ]
                     for lang_key, translated_text in lang_fields:
                         if is_garbage_translation(translated_text):
@@ -550,6 +600,7 @@ class TranslationCog(commands.Cog):
                         "thai": "thai",
                         "vietnamese": "vietnamese",
                         "japanese": "japanese",
+                        "russian": "russian",
                     }
                     for target_lang, target_channel_id in LANGUAGE_CHANNELS.items():
                         if target_lang == lang or target_channel_id == channel_id:
@@ -631,6 +682,7 @@ class TranslationCog(commands.Cog):
                         "thai": "thai",
                         "vietnamese": "vietnamese",
                         "japanese": "japanese",
+                        "russian": "russian",
                     }
                     for lang, channel_id in LANGUAGE_CHANNELS_GENERAL.items():
                         if lang in ["malay", "tagalog"]:
