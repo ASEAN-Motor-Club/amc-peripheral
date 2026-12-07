@@ -159,6 +159,7 @@ async def test_ingest_dashboard_translations_posts_valid_languages(cog):
         thai="ต้องการน้ำมัน",
         vietnamese="Cần nhiên liệu",
         japanese="",
+        russian="Нужно топливо",
     )
 
     with (
@@ -187,5 +188,45 @@ async def test_ingest_dashboard_translations_posts_valid_languages(cog):
         "id": "Butuh bensin",
         "th": "ต้องการน้ำมัน",
         "vi": "Cần nhiên liệu",
+        "ru": "Нужно топливо",
     }
     assert captured["json"]["discord_message"]["author_name"] == "Driver"
+
+
+@pytest.mark.asyncio
+async def test_translate_multi_with_english_uses_backend_cache_when_complete(cog):
+    class FakeResp:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def json(self):
+            return {
+                "translations": {
+                    "en": "gg",
+                    "zh-hans": "打得好",
+                    "id": "gg",
+                    "th": "gg",
+                    "vi": "gg",
+                    "ja": "gg",
+                    "ru": "гг",
+                }
+            }
+
+    cog.bot.http_session = MagicMock()
+    cog.bot.http_session.get = MagicMock(return_value=FakeResp())
+    cog._translate_structured = AsyncMock()
+
+    with (
+        patch("amc_peripheral.bot.translation_cog.RADIO_INTERNAL_TOKEN", "bridge-secret"),
+        patch("amc_peripheral.bot.translation_cog.BACKEND_API_URL", "http://asean-mt-server:9000"),
+    ):
+        res = await cog.translate_multi_with_english("Driver", "gg")
+
+    cog._translate_structured.assert_not_awaited()
+    assert res.russian == "гг"
+    assert res.chinese == "打得好"

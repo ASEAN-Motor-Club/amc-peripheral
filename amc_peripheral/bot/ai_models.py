@@ -14,6 +14,7 @@ class MultiTranslation(BaseModel):
     vietnamese: Optional[str] = Field(default="", alias="Vietnamese")
     chinese: Optional[str] = Field(default="", alias="Chinese")
     japanese: Optional[str] = Field(default="", alias="Japanese")
+    russian: Optional[str] = Field(default="", alias="Russian")
 
 
 class MultiTranslationWithEnglish(BaseModel):
@@ -25,6 +26,7 @@ class MultiTranslationWithEnglish(BaseModel):
     vietnamese: Optional[str] = Field(default="", alias="Vietnamese")
     chinese: Optional[str] = Field(default="", alias="Chinese")
     japanese: Optional[str] = Field(default="", alias="Japanese")
+    russian: Optional[str] = Field(default="", alias="Russian")
 
 
 class ModerationResponse(BaseModel):
