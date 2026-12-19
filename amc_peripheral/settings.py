@@ -59,11 +59,12 @@ GENERAL_CHANNEL_ID = int(os.environ.get("GENERAL_CHANNEL_ID", "13417754944961291
 GAME_ANNOUNCEMENTS_CHANNEL_ID = int(
     os.environ.get("GAME_ANNOUNCEMENTS_CHANNEL_ID", "1373149137897263124")
 )
+# Tailnet IP literal for asean-mt-server (no MagicDNS/public dependency).
 GAME_SERVER_API_URL = os.environ.get(
-    "GAME_SERVER_API_URL", "http://asean-mt-server:8080"
+    "GAME_SERVER_API_URL", "http://100.127.35.95:8080"
 )
 BACKEND_API_URL = os.environ.get(
-    "BACKEND_API_URL", "http://asean-mt-server:9000"
+    "BACKEND_API_URL", "http://100.127.35.95:9000"
 )
 GAME_CHAT_CHANNEL_ID = int(
     os.environ.get("GAME_CHAT_CHANNEL_ID", "1344219722886938626")
