@@ -220,6 +220,7 @@ LANGUAGE_CHANNELS = get_env_dict(
         "tagalog": 1346744822660206623,
         "chinese": 1348247390099996763,
         "japanese": 1364643230443900928,
+        "russian": 1584079567142920213,
     },
 )
 

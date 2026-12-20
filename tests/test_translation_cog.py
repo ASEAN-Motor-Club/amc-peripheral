@@ -230,3 +230,19 @@ async def test_translate_multi_with_english_uses_backend_cache_when_complete(cog
     cog._translate_structured.assert_not_awaited()
     assert res.russian == "гг"
     assert res.chinese == "打得好"
+
+
+def test_language_channels_maps_russian_and_all_translated_fields():
+    """Every language the translator emits must have a Discord channel mapped."""
+    from amc_peripheral.bot.ai_models import MultiTranslationWithEnglish
+    from amc_peripheral.settings import LANGUAGE_CHANNELS
+
+    assert LANGUAGE_CHANNELS["russian"] == 1584079567142920213
+    missing = set(MultiTranslationWithEnglish.model_fields) - set(LANGUAGE_CHANNELS)
+    assert not missing, f"translated languages without a channel: {missing}"
+
+
+def test_supported_languages_includes_russian():
+    from amc_peripheral.bot.translation_cog import SUPPORTED_LANGUAGES
+
+    assert "Russian" in SUPPORTED_LANGUAGES

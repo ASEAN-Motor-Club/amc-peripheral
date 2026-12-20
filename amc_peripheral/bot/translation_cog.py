@@ -98,7 +98,7 @@ LOCALE_TO_LANGUAGE = {
 }
 
 # Supported languages for slash command choices
-SUPPORTED_LANGUAGES = ["English", "Chinese", "Indonesian", "Thai", "Vietnamese", "Japanese"]
+SUPPORTED_LANGUAGES = ["English", "Chinese", "Indonesian", "Thai", "Vietnamese", "Japanese", "Russian"]
 
 
 class TranslationCog(commands.Cog):
@@ -522,7 +522,8 @@ class TranslationCog(commands.Cog):
                         f"id={result.indonesian!r} "
                         f"th={result.thai!r} "
                         f"vi={result.vietnamese!r} "
-                        f"ja={result.japanese!r}"
+                        f"ja={result.japanese!r} "
+                        f"ru={result.russian!r}"
                     )
                     
                     # Send to each language channel, skipping garbage translations
