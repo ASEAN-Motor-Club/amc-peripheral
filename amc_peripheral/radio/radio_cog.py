@@ -6660,6 +6660,13 @@ Script:
                         f"{BACKEND_API_URL}/api/bot_events/",
                         timeout=aiohttp.ClientTimeout(total=None, sock_connect=10),
                     ) as resp:
+                        if resp.status != 200:
+                            # Non-200 is not an event stream; 4xx (e.g.
+                            # DisallowedHost) will not fix itself quickly, so
+                            # park for 5 min instead of hot-looping.
+                            if 400 <= resp.status < 500:
+                                retry_delay = 300
+                            raise RuntimeError(f"Radio SSE HTTP {resp.status}")
                         log.info(f"Radio SSE connected, status: {resp.status}")
                         retry_delay = 5  # Reset backoff on successful connection
                         async for line in resp.content:
@@ -6677,6 +6684,8 @@ Script:
                                 log.warning(
                                     f"SSE event handler crashed for {event!r}: {e}"
                                 )
+                        # A closed stream (clean EOF) must back off too.
+                        raise RuntimeError("Radio SSE stream closed")
             except asyncio.CancelledError:
                 log.info("Radio SSE listener cancelled")
                 break

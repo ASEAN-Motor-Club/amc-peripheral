@@ -1886,6 +1886,14 @@ class KnowledgeCog(commands.Cog):
                         f"{BACKEND_API_URL}/api/bot_events/",
                         timeout=aiohttp.ClientTimeout(total=None, sock_connect=10),
                     ) as resp:
+                        if resp.status != 200:
+                            # A non-200 (e.g. DisallowedHost 400 from a Host-header
+                            # mismatch) is not an event stream: consume it as an
+                            # error. 4xx will not fix itself on a fast retry, so
+                            # park for 5 min instead of hot-looping the endpoint.
+                            if 400 <= resp.status < 500:
+                                retry_delay = 300
+                            raise RuntimeError(f"SSE HTTP {resp.status}")
                         log.info(f"SSE connected, status: {resp.status}")
                         retry_delay = 5  # Reset backoff on successful connection
                         async for line in resp.content:
@@ -1909,6 +1917,8 @@ class KnowledgeCog(commands.Cog):
                                     task.add_done_callback(self._active_tasks.discard)
                                 except json.JSONDecodeError as e:
                                     log.warning(f"Failed to parse SSE event: {e}")
+                        # A closed stream (clean EOF) must back off too.
+                        raise RuntimeError("SSE stream closed")
             except asyncio.CancelledError:
                 log.info("SSE listener cancelled")
                 break
