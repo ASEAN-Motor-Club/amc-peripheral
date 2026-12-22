@@ -46,9 +46,51 @@ in {
 
         # songs = playlist(reload_mode="watch", "/var/lib/radio/songs")
         songs = playlist("/var/lib/radio/prev_requests")
+
+        # --- Evening genre blocks: 19:00-21:00 SEA (UTC+7) ---
+        # The blocks only shape the BACKGROUND rotation. q_or_songs still
+        # prefers the request queue, so a queued request always plays next
+        # (the block resumes when the queue is empty).
+        # The genre dirs are symlink farms built from /var/lib/radio/genre_map.json
+        # by radio/build_genre_dirs.py — one dir per genre, same directory depth
+        # as prev_requests so on-air title parsing (Requester-Title) still works.
+        genre_electronic = playlist("/var/lib/radio/genre_electronic")
+        genre_ost = playlist("/var/lib/radio/genre_ost")
+        genre_rock = playlist("/var/lib/radio/genre_rock")
+        genre_kpop = playlist("/var/lib/radio/genre_kpop")
+
+        # The host clock is UTC; SEA local time (+07, no DST) is derived here
+        # (time.predicate ignores its weekday part, so the day test is a lambda).
+        def sea_clock() =
+          t = time.utc()
+          h = t.hour + 7
+          d = t.week_day + (if h >= 24 then 1 else 0 end)
+          wd = if d > 7 then d - 7 else d end
+          hr = if h >= 24 then h - 24 else h end
+          {week_day = wd, hour = hr}
+        end
+
+        def evening_block(days) =
+          def pred() =
+            c = sea_clock()
+            c.hour >= 19 and c.hour < 21 and list.mem(c.week_day, days)
+          end
+          pred
+        end
+
+        # week_day: 1=Mon .. 7=Sun. Mon/Fri electronic, Tue/Sat OST,
+        # Wed/Sun rock, Thu K-Pop/J-Pop; the full pool plays the other hours.
+        rotation = switch(track_sensitive=true, [
+          (evening_block([1, 5]), genre_electronic),
+          (evening_block([2, 6]), genre_ost),
+          (evening_block([3, 7]), genre_rock),
+          (evening_block([4]), genre_kpop),
+          ({true}, songs)
+        ])
+
         # songs = random(weights=[1, 2], [songs, prev_requests])
         q_or_songs = amplify(1., override="replaygain_track_gain",
-          fallback(track_sensitive=true, [queue, songs]))
+          fallback(track_sensitive=true, [queue, rotation]))
 
         event_songs = crossfade(amplify(1., override="replaygain_track_gain",
           playlist(reload_mode="watch", "/var/lib/radio/event_songs")))
