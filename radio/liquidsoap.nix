@@ -47,7 +47,7 @@ in {
         # songs = playlist(reload_mode="watch", "/var/lib/radio/songs")
         songs = playlist("/var/lib/radio/prev_requests")
 
-        # --- Evening genre blocks: 19:00-21:00 SEA (UTC+7) ---
+        # --- Evening genre blocks: 19:00-23:00 SEA (UTC+7) ---
         # The blocks only shape the BACKGROUND rotation. q_or_songs still
         # prefers the request queue, so a queued request always plays next
         # (the block resumes when the queue is empty).
@@ -73,13 +73,14 @@ in {
         def evening_block(days) =
           def pred() =
             c = sea_clock()
-            c.hour >= 19 and c.hour < 21 and list.mem(c.week_day, days)
+            c.hour >= 19 and c.hour < 23 and list.mem(c.week_day, days)
           end
           pred
         end
 
         # week_day: 1=Mon .. 7=Sun. Mon/Fri electronic, Tue/Sat OST,
-        # Wed/Sun rock, Thu K-Pop/J-Pop; the full pool plays the other hours.
+        # Wed/Sun rock, Thu K-Pop/J-Pop (19-23 SEA = 12-16 UTC); the full pool
+        # plays the other hours.
         rotation = switch(track_sensitive=true, [
           (evening_block([1, 5]), genre_electronic),
           (evening_block([2, 6]), genre_ost),
