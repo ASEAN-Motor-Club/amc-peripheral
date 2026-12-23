@@ -58,6 +58,8 @@ in {
         genre_ost = playlist("/var/lib/radio/genre_ost")
         genre_rock = playlist("/var/lib/radio/genre_rock")
         genre_kpop = playlist("/var/lib/radio/genre_kpop")
+        genre_battlespec = playlist("/var/lib/radio/genre_battlespec")
+        christmas_songs = playlist("/var/lib/radio/christmas_songs")
 
         # The host clock is UTC; SEA local time (+07, no DST) is derived here
         # (time.predicate ignores its weekday part, so the day test is a lambda).
@@ -70,6 +72,16 @@ in {
           {week_day = wd, hour = hr}
         end
 
+        # One-off Christmas Day event: 25 Dec SEA (24 Dec 17:00 UTC .. 25 Dec 17:00 UTC).
+        def christmas_day() =
+          def pred() =
+            t = time.utc()
+            (t.month == 12 and t.day == 24 and t.hour >= 17) or
+              (t.month == 12 and t.day == 25 and t.hour < 17)
+          end
+          pred
+        end
+
         def evening_block(days) =
           def pred() =
             c = sea_clock()
@@ -78,14 +90,16 @@ in {
           pred
         end
 
-        # week_day: 1=Mon .. 7=Sun. Mon/Fri electronic, Tue/Sat OST,
-        # Wed/Sun rock, Thu K-Pop/J-Pop (19-23 SEA = 12-16 UTC); the full pool
-        # plays the other hours.
+        # week_day: 1=Mon .. 7=Sun. Mon/Fri electronic, Tue OST, Wed/Sun rock,
+        # Thu K-Pop/J-Pop, Sat BattleSpec Song Request Mix (19-23 SEA = 12-16 UTC);
+        # the full pool plays the other hours.
         rotation = switch(track_sensitive=true, [
+          (christmas_day(), christmas_songs),
           (evening_block([1, 5]), genre_electronic),
-          (evening_block([2, 6]), genre_ost),
+          (evening_block([2]), genre_ost),
           (evening_block([3, 7]), genre_rock),
           (evening_block([4]), genre_kpop),
+          (evening_block([6]), genre_battlespec),
           ({true}, songs)
         ])
 
