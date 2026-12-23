@@ -58,6 +58,7 @@ in {
         genre_ost = playlist("/var/lib/radio/genre_ost")
         genre_rock = playlist("/var/lib/radio/genre_rock")
         genre_kpop = playlist("/var/lib/radio/genre_kpop")
+        genre_battlespec = playlist("/var/lib/radio/genre_battlespec")
 
         # The host clock is UTC; SEA local time (+07, no DST) is derived here
         # (time.predicate ignores its weekday part, so the day test is a lambda).
@@ -78,14 +79,15 @@ in {
           pred
         end
 
-        # week_day: 1=Mon .. 7=Sun. Mon/Fri electronic, Tue/Sat OST,
-        # Wed/Sun rock, Thu K-Pop/J-Pop (19-23 SEA = 12-16 UTC); the full pool
-        # plays the other hours.
+        # week_day: 1=Mon .. 7=Sun. Mon/Fri electronic, Tue OST, Wed/Sun rock,
+        # Thu K-Pop/J-Pop, Sat BattleSpec Song Request Mix (19-23 SEA = 12-16 UTC);
+        # the full pool plays the other hours.
         rotation = switch(track_sensitive=true, [
           (evening_block([1, 5]), genre_electronic),
-          (evening_block([2, 6]), genre_ost),
+          (evening_block([2]), genre_ost),
           (evening_block([3, 7]), genre_rock),
           (evening_block([4]), genre_kpop),
+          (evening_block([6]), genre_battlespec),
           ({true}, songs)
         ])
 
