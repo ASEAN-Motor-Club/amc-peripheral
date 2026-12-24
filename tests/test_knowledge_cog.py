@@ -273,7 +273,7 @@ async def test_global_chat_history_rolling_window():
 
 @pytest.mark.asyncio
 async def test_bot_command_sends_sunset_notice():
-    """In-game /bot is retired — the SSE handler announces the Discord redirect."""
+    """In-game /bot is retired — the SSE handler announces the @annie redirect."""
     bot = MagicMock()
     bot.http_session = AsyncMock()
     cog = KnowledgeCog(bot)
@@ -294,8 +294,10 @@ async def test_bot_command_sends_sunset_notice():
         })
 
     assert len(announced) == 1
-    assert "retired" in announced[0]
-    assert "#ask-bot" in announced[0]
+    assert "no longer respond to /bot" in announced[0]
+    assert "@annie <question>" in announced[0]
+    assert "@Annie" in announced[0]
+    assert "#ask-bot" not in announced[0]
     # The command text itself still lands in global chat history
     assert any(msg == "is it?" for _, _, msg in cog._global_chat_history)
 
@@ -753,8 +755,8 @@ async def test_ingame_reply_is_not_truncated():
     cog = KnowledgeCog(bot)
 
     notice = (
-        "The in-game /bot has been retired. Ask me on Discord instead: "
-        "#ask-bot or @mention me."
+        "I no longer respond to /bot, sorry! In game, type @annie <question>. "
+        "On Discord, tag @Annie."
     )
     announced = []
 
