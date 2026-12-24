@@ -2037,9 +2037,9 @@ class KnowledgeCog(commands.Cog):
                     -self._max_global_history :
                 ]
 
-            # In-game /bot is retired — Annie answers on Discord only
-            # (#ask-bot, @mention, /bot slash). Point players there, at most
-            # once per player per cooldown window to avoid game-chat spam.
+            # In-game /bot is retired — players ask via the in-game @annie
+            # mention or tag Annie on Discord. Point them there, at most once
+            # per player per cooldown window to avoid game-chat spam.
             if event.get("is_bot_command"):
                 log.info(f"/bot command from {player_name} (retired): {message}")
                 now_mono = time.monotonic()
@@ -2047,7 +2047,7 @@ class KnowledgeCog(commands.Cog):
                     self._sunset_notice_sent[player_id] = now_mono
                     await announce_in_game(
                         self.bot.http_session,
-                        "The in-game /bot has been retired. Ask me on Discord instead: #ask-bot or @mention me.",
+                        "I no longer respond to /bot, sorry! In game, type @annie <question>. On Discord, tag @Annie.",
                     )
             return
 
@@ -2301,7 +2301,7 @@ class KnowledgeCog(commands.Cog):
             return
 
         # Note: the in-game /bot is retired — the SSE handler replies with a
-        # sunset notice pointing to #ask-bot / @mention.
+        # notice pointing to the in-game @annie mention or Discord.
 
         # 2. Knowledge Update (Forum/News)
         # Forum channel knowledge update
