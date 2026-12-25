@@ -576,6 +576,18 @@ class TrackConfirmView(discord.ui.View):
 METADATA_TIMEOUT = 45  # Max seconds for YouTube metadata extraction (search + info)
 DOWNLOAD_TIMEOUT = 120  # Max seconds for the actual audio download + ffmpeg conversion
 MAX_SONG_DURATION = 10 * 60  # Max song length in seconds (10 minutes)
+# Non-music title guard: a ytsearch resolution of a trending pick can land on a
+# download/install/tutorial video instead of a song (observed:
+# "How To Download & Play GTA Vice City On PC/Laptop" auto-queued 7x). Matched
+# case-insensitively against the RESOLVED YouTube title. Auto-queue paths pass
+# reject_non_music=True (skip + warn); user requests only get a log flag.
+NON_MUSIC_TITLE_PATTERNS = (
+    r"\bhow\s+to\s+(download|install|play|get|fix|run|use|set\s?up)\b",
+    r"\b(download|install)\b.*\b(pc|laptop|android|ios|windows|mac|linux|apk|exe)\b",
+    r"\b(free\s+download|crack(ed|ing)?|keygen|serial\s+key|activation\s+(code|key)|license\s+key)\b",
+    r"\b(tutorial|walkthrough|step[- ]by[- ]step|for\s+beginners|full\s+guide)\b",
+    r"\bmod\s+apk\b|\bapk\s+mod\b|\b\.apk\b|\bexe\s+file\b",
+)
 # Liquidsoap fully decodes/prepares each pushed request on its clock thread as
 # they arrive (~2.3s of ffmpeg work per ~4min track). A burst of pushes (e.g. a
 # 10-song playlist play) lands 20-25s of decode work at once and wedges the
@@ -2503,7 +2515,8 @@ Script:
                 song_query = await self._pick_trending_song()
                 self.bot.loop.create_task(
                     self._fire_and_forget_queue(
-                        song_query, "DJ Annie", notify_fn, bypass_throttling=True
+                        song_query, "DJ Annie", notify_fn, bypass_throttling=True,
+                        reject_non_music=True,
                     )
                 )
                 return "Queueing a trending song for you..."
@@ -3100,12 +3113,14 @@ Script:
                 await channel.send(f"Failed to process request for {requester}: {e}")
 
     async def _fire_and_forget_queue(
-        self, query: str, requester: str, notify_fn, bypass_throttling=False
+        self, query: str, requester: str, notify_fn, bypass_throttling=False,
+        reject_non_music=False,
     ):
         """Download and queue a song in the background, then notify."""
         try:
             title, _ = await self.request_song(
-                query, requester, bypass_throttling=bypass_throttling
+                query, requester, bypass_throttling=bypass_throttling,
+                reject_non_music=reject_non_music,
             )
             if bypass_throttling:
                 self.db.add_auto_queue(song_title=str(title))
@@ -4027,12 +4042,23 @@ Script:
             raise
         return rid
 
+    @staticmethod
+    def _non_music_title_reason(title: str) -> str | None:
+        """Return the matched pattern when a RESOLVED title looks like a
+        non-music video (download/install guide, crack, tutorial), else None."""
+        low = (title or "").lower()
+        for pat in NON_MUSIC_TITLE_PATTERNS:
+            if re.search(pat, low):
+                return pat
+        return None
+
     async def request_song(
         self,
         youtube_link: str,
         requester: str,
         discord_id: str | None = None,
         bypass_throttling=False,
+        reject_non_music=False,
     ):
         # --- Pre-download validation ---
         self._validate_song_request(youtube_link, requester, bypass_throttling)
@@ -4052,6 +4078,21 @@ Script:
         screening = await self._screen_song_content(title, artist)
         if screening:
             raise Exception(f"Song blocked: {screening}")
+
+        # --- Non-music title guard (download guides / installers / cracks) ---
+        non_music = self._non_music_title_reason(title)
+        if non_music:
+            if reject_non_music:
+                log.warning(
+                    f"Flagged non-music candidate '{title}' (matched {non_music})"
+                    " — not queueing"
+                )
+                raise Exception(
+                    f'"{title}" looks like a non-music video (matched {non_music}). Skipped.'
+                )
+            log.info(
+                f"Flagged non-music title on request: '{title}' (matched {non_music})"
+            )
 
         # --- Checks that need resolved metadata ---
         normalized_title = title.lower().strip()
@@ -4364,6 +4405,7 @@ Script:
                 requester="DJ Annie",
                 discord_id=None,
                 bypass_throttling=True,
+                reject_non_music=True,
             )
             self.db.add_auto_queue(song_title=str(title))
             await channel.send(f'🎵 {requester} triggered a trending song: "{title}"!')
@@ -4924,6 +4966,7 @@ Script:
                 requester="DJ Annie",
                 discord_id=None,
                 bypass_throttling=True,
+                reject_non_music=True,
             )
             self.db.add_auto_queue(song_title=str(title))
             await interaction.followup.send(f"🎵 Auto-queued **{title}**!")
@@ -5387,8 +5430,15 @@ Script:
                     requester="DJ Annie",
                     discord_id=None,
                     bypass_throttling=True,
+                    reject_non_music=True,
                 )
                 self.db.add_auto_queue(song_title=str(title))
+                # Also record the picker's query string: _pick_trending_song filters
+                # candidates as "<artist> - <name>" against auto_queued_songs
+                # titles, so storing only the resolved YouTube title never matches
+                # and the same candidate recurs every cycle.
+                if not song_query.startswith("ytsearch:"):
+                    self.db.add_auto_queue(song_title=song_query)
                 log.info(f"Auto-queued trending song: {title}")
             except asyncio.CancelledError:
                 raise
@@ -5398,6 +5448,8 @@ Script:
                 # tracks error here instead of queueing. Log and let the next
                 # cycle pick a different song.
                 log.warning(f"Auto-queue candidate rejected, will retry next cycle: {e}")
+                if not song_query.startswith("ytsearch:"):
+                    self.db.add_auto_queue(song_title=song_query)
         except Exception as e:
             log.error(f"Failed to auto-queue trending song: {e}")
 
