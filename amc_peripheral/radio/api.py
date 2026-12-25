@@ -291,6 +291,7 @@ async def handle_queue_trending(request: web.Request) -> web.Response:
             requester="DJ Annie",
             discord_id=None,
             bypass_throttling=True,
+            reject_non_music=True,
         )
         cog.db.add_auto_queue(song_title=str(title))
         return web.json_response({"ok": True, "title": title})
@@ -618,6 +619,7 @@ async def handle_internal_queue_trending(request: web.Request) -> web.Response:
             requester="DJ Annie",
             discord_id=None,
             bypass_throttling=True,
+            reject_non_music=True,
         )
         cog.db.add_auto_queue(song_title=str(title))
         return web.json_response({"ok": True, "title": title})
