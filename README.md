@@ -2,6 +2,14 @@
 
 This repository (`amc_peripheral`) hosts the backend services, community Discord bots, and auxiliary tools for the ASEAN Motor Club's MotorTown community. Ideally, this should be the place for community members to contribute their own custom bots, cogs, or mini-sites.
 
+## ASEAN City
+
+The community bot includes an optional [ASEAN City cog](amc_peripheral/bot/aseancity_cog.py). Set `ASEANCITY_API_URL` and `ASEANCITY_STATUS_CHANNEL_ID` in the amc-bot service environment for an updating status board. The board can share Motor Town's status channel. Use a separate `ASEANCITY_GAME_CHAT_CHANNEL_ID` for ASEAN City.
+
+For two-way chat, pair `ASEANCITY_BRIDGE_TOKEN` with the dedicated host's `DISCORD_BRIDGE_TOKEN` and `ASEANCITY_WEBHOOK_SECRET` with the signing secret for its `amc-discord` subscription. The receiver defaults to `http://127.0.0.1:7012/webhooks/aseancity`. See **AMC Discord** in `aseancity/docs/DEDICATED_SERVER.md` for the full configuration, optional feeds and permissions. Keep `ASEANCITY_API_TOKEN` unset unless the bot should have management access.
+
+In the Nix development shell, run `ASEANCITY_TEST_ROOT="$HOME/aseancity" python -m pytest -q tests/test_aseancity_cog.py` to test with a real local game server and mocked Discord channels.
+
 ## Dependency Management with `uv`
 
 This project uses [uv](https://github.com/astral-sh/uv) for fast, reliable Python package management and project isolation.

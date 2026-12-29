@@ -17,6 +17,7 @@ from .court_cog import CourtCog
 from .ballot_cog import BallotCog
 from .workshop_forward_cog import WorkshopForwardCog
 from .distance_cog import DistanceCog
+from .aseancity_cog import AseanCityCog
 
 log = logging.getLogger(__name__)
 
@@ -45,6 +46,12 @@ class AMCBot(commands.Bot):
         await self.add_cog(BallotCog(self))
         await self.add_cog(WorkshopForwardCog(self))
         await self.add_cog(DistanceCog(self))
+        city = AseanCityCog(self)
+        if city.configured:
+            try:
+                await self.add_cog(city)
+            except (OSError, ValueError):
+                log.exception("ASEAN City is unavailable. Check the channel and listener configuration.")
 
         # Sync tree
         guild = discord.Object(id=GUILD_ID)
